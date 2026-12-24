@@ -1,0 +1,101 @@
+================================================================================
+ FLOCK - SECURITY NOTES AND HONEST THREAT MODEL
+ Read this before deciding what to trust this tool with.
+================================================================================
+
+WHAT FLOCK IS
+-------------
+A Tier-1 folder gate: NTFS deny ACEs (access rules enforced by Windows
+itself) + a PBKDF2-HMAC-SHA256 password check + a padlock icon + an audit
+log + auto-relock scheduled tasks. No background services, no drivers.
+
+WHAT IT RELIABLY STOPS
+----------------------
++ Other standard (non-admin) accounts on this PC reading your folders.
++ Casual snooping from anyone using your account (they get "Access denied"
+  everywhere; removing the deny requires knowing icacls or owning the DACL).
++ Network / other-process access while locked (the deny applies to every
+  process; open file handles at lock time keep their access until closed).
++ OneDrive/sync/indexing/backup tools reading the folder while locked.
+
+WHAT IT DOES NOT STOP (be honest with yourself)
+------------------------------------------------
+- THE OWNER. Windows grants the object owner implicit WRITE_DAC: the owner
+  can always reset permissions without any password. If someone uses YOUR
+  Windows account, they can run:
+      icacls "C:\locked" /remove:d *S-1-1-0
+  FLOCK's password slows them down and leaves an audit trail; it cannot
+  cryptographically stop the owner of the machine.
+- ADMINISTRATORS. Admins can take ownership and reset ACLs.
+- PHYSICAL ACCESS. Boot a Linux USB / pull the disk / offline forensics:
+  NTFS ACLs are metadata on the disk and can be bypassed offline.
+- The PBKDF2 verifier is stored in config\flock-config.json (hash + salt,
+  never the password). An owner-level user who reads it can replay it to
+  the unlock command. That is within the same trust boundary as the point
+  above - the owner of the account can already defeat the lock - but you
+  should know it exists. Verifiers are compared in constant time and never
+  printed by any command or log.
+- Scheduled-task based auto-relock can be deleted by the user.
+
+IF YOU NEED REAL SECRECY
+------------------------
+Use encryption, where the bytes themselves are ciphertext without a key:
+  - VeraCrypt containers (free, AES-256, strong)
+  - Windows EFS per-folder encryption (built-in)
+  - BitLocker for whole drives
+FLOCK is a lock on the door. Encryption is a safe. For a stolen-laptop
+threat model you want the safe.
+
+ONEDRIVE WARNING (important)
+----------------------------
+Locked folders are unreadable BY EVERYONE - including the OneDrive sync
+engine. OneDrive will flag "files need attention" while a vault is locked.
+That is expected and it recovers when you unlock. Risks to understand:
+  - Never lock your entire OneDrive / Desktop / Documents root (FLOCK
+    refuses anyway).
+  - Long lock times on synced folders invite sync conflicts.
+  - RECOMMENDATION: keep real vaults OUTSIDE OneDrive (e.g. C:\FLOCK-Vaults)
+    and use OneDrive folders only for casual privacy, briefly locked.
+Microsoft's own OneDrive Personal Vault solves this properly with
+encryption; FLOCK's Tier-1 lock behaves differently on purpose.
+
+CRYPTO DETAILS
+--------------
+- Password verifier: PBKDF2-HMAC-SHA256, 210,000 iterations (OWASP 2023
+  guidance), 16-byte random salt, 32-byte derived key, constant-time
+  compare. Verified against three independent implementations (PowerShell
+  Rfc2898DeriveBytes, Node crypto, browser WebCrypto) with published
+  known-answer test vectors.
+- The web app derives the verifier in YOUR browser (WebCrypto) and sends
+  only the derived 32 bytes; your password never leaves the browser and is
+  never written anywhere.
+- DACL backups and the audit log live in config\ and logs\.
+
+EDGE CASES TO KNOW
+-------------------
+- Files already open at lock time keep their access until closed. Close
+  your apps before locking (the lock output tells you if the folder was
+  still readable, and it verifies the lock before reporting success).
+- Folders that contain items with INHERITANCE DISABLED and explicit ACLs
+  (rare - some installers do this) will not fully inherit the deny. FLOCK
+  locks the tree via inheritance; paranoid cases: run icacls /inheritance:e
+  first or check with icacls <folder> after locking.
+- The padlock icon is cosmetic (desktop.ini). Explorer may need an F5 to
+  refresh it. Icon does not appear for other users who never see the
+  folder contents anyway (they get Access Denied).
+- Renaming the FLOCK folder breaks the icon path and scheduled tasks;
+  re-run the Control Room deploy to fix paths.
+
+AUDIT TRAIL
+-----------
+logs\audit.jsonl records: lock, unlock, unlock-denied (with failed hash
+prefix), relock, repair, uninstall, errors - with timestamp, user, host,
+process id. Append-only by convention; an owner can of course edit it
+(same trust boundary as everything else on this machine).
+
+TL;DR
+-----
+FLOCK = excellent against casual/cross-account snooping on a running PC.
+FLOCK = NOT protection against you-account compromise, admins, or offline
+attacks. For those, use encryption.
+================================================================================

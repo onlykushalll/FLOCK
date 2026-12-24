@@ -1,0 +1,9 @@
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "control-flow-guard",
+    "-C", "link-arg=/DYNAMICBASE",
+    "-C", "link-arg=/NXCOMPAT",
+    "-C", "link-arg=/HIGHENTROPYVA",
+    "-C", "link-arg=/CETCOMPAT",
+    "-C", "link-arg=/DEBUG:NONE",
+]

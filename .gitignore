@@ -1,0 +1,32 @@
+# Build outputs & binaries
+flock-rs/target/
+native/*.exe
+native/*.stage
+native/*.old
+dist/
+
+# Local test fixtures & runtime data (never commit)
+test flock/
+*.dat
+*.dpapi
+*.idx
+*.cfg
+*.log
+*.tmp
+*.stage
+*.old
+shield-recovery.*
+shield-rules.*
+
+# Secrets & certificates
+.env
+*.env
+*.pfx
+*.p12
+*.pem
+*.key
+
+# OS junk
+desktop.ini
+Thumbs.db
+.DS_Store

@@ -1,0 +1,1698 @@
+use crate::defense::{is_system_low_memory, lower_worker_thread_priority};
+use crate::gfx::{
+    argb, format_eta_compact, wide, Canvas, FontPack, COL_AMBER, COL_AMBER_BORDER, COL_AMBER_GLOW,
+    COL_BORDER, COL_BORDER_STRONG, COL_CARD_BOT, COL_CARD_TOP, COL_DIM, COL_EMERALD, COL_EMERALD_FILL_TOP, COL_EMERALD_GLOW,
+    COL_INSET_TOP, COL_MUTED, COL_ROSE, COL_ROSE_GLOW, COL_SEALED_GLOW, COL_SEALED_INK, COL_SKY,
+    COL_TEXT, COL_WHITE,
+};
+use crate::legacy::{available_phys_ram_bytes, HotkeyConfig};
+use crate::shield::app_guard::{
+    app_target_basenames, discover_system_apps, is_process_elevated, list_running_processes,
+    relaunch_elevated, terminate_guarded_apps, AppRuleDisplay,
+};
+use crate::shield::browser_guard::{
+    close_matching_browser_windows, scan_open_browser_windows, scan_open_browser_windows_fast,
+};
+use crate::shield::domain_hash::{
+    is_valid_hosts_sinkhole_domain, normalize_host, DomainRuleSet, SiteRuleDisplay,
+};
+use crate::shield::live_guard::{
+    cleanup_single_app_leftovers, clear_shield_pin, engage_live_lock,
+    has_active_wfp_session, has_pending_recovery, has_shield_pin,
+    has_stale_shield_state_fast, is_installed_protected, is_safe_exe_restore_path,
+    load_or_create_domain_salt, load_shield_rules, log_shield_event, release_live_lock,
+    restart_chromium_browsers_gracefully, save_shield_pin, save_shield_rules, verify_shield_pin,
+    LIVE_DOMAIN_SALT,
+};
+use crate::shield::net_filter::LoopbackFilterProxy;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use zeroize::Zeroize;
+use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ShieldSubTab {
+    Apps,
+    Websites,
+    Safety,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ShieldPinMode {
+    SetPin,
+    SetPinConfirm,
+    VerifyUnlock,
+    VerifyClearPin,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum ShieldAction {
+    SwitchSubTab(ShieldSubTab),
+    ToggleLockState,
+    ToggleApp(usize),
+    ToggleSite(usize),
+    RemoveApp(usize),
+    RemoveSite(usize),
+    RefreshApps,
+    AddAppExe,
+    ToggleAddSiteInput,
+    SubmitAddSite,
+    ScanBrowsers,
+    ToggleStrictIpBlock,
+    ToggleStrictBrowserPolicy,
+    TriggerPinSetupOrClear,
+    CancelPinPrompt,
+    SubmitPinPrompt,
+    ForceCleanup,
+    ReloadBrowsers,
+    Scroll(i32),
+}
+
+#[derive(Clone)]
+struct WatchCfg {
+    apps: Vec<AppRuleDisplay>,
+    sites: Vec<SiteRuleDisplay>,
+}
+
+pub enum BgShieldOutcome {
+    Reloaded(Result<String, String>),
+    Scanned(String),
+    AppsDetected(Vec<AppRuleDisplay>),
+    Unlocked(Result<String, String>),
+    Locked(Result<String, String>),
+}
+
+pub struct ShieldState {
+    pub is_admin: bool,
+    pub subtab: ShieldSubTab,
+    pub shield_locked: bool,
+    pub strict_ip_block: bool,
+    pub strict_browser_policy: bool,
+    pub apps: Vec<AppRuleDisplay>,
+    pub sites: Vec<SiteRuleDisplay>,
+    pub app_scroll: usize,
+    pub site_scroll: usize,
+    pub running_names: BTreeSet<String>,
+    pub proxy: Option<Arc<LoopbackFilterProxy>>,
+    pub adding_site: bool,
+    pub site_input: String,
+    pub pin_mode: Option<ShieldPinMode>,
+    pub pin_input: String,
+    pin_pending_new: String,
+    pin_fail_count: u32,
+    pin_lockout_until: Option<Instant>,
+    pub stale_state_cached: bool,
+    pub bg_busy: bool,
+    pub bg_op_is_lock: Option<bool>,
+    pending_shield_op: Option<bool>,
+    bg_result: Arc<Mutex<Option<BgShieldOutcome>>>,
+    pub domain_salt: [u8; 32],
+    pub last_scan_summary: String,
+    pub status_line: String,
+    pub status_is_err: bool,
+    pub skip_cleanup_on_exit: bool,
+    watch_cfg: Arc<Mutex<WatchCfg>>,
+    watch_stop: Option<Arc<AtomicBool>>,
+    watch_done: Option<Arc<AtomicBool>>,
+    watch_thread: Option<JoinHandle<()>>,
+}
+
+impl ShieldState {
+    pub fn new(start_live_runtime: bool) -> Self {
+        let is_admin = is_process_elevated();
+        let (apps, sites, strict_ip_block, strict_browser_policy) = load_shield_rules();
+        let domain_salt = if start_live_runtime && is_admin {
+            load_or_create_domain_salt()
+        } else {
+            LIVE_DOMAIN_SALT
+        };
+        let proxy = if start_live_runtime {
+            let active: Vec<SiteRuleDisplay> = sites.iter().filter(|s| s.enabled).cloned().collect();
+            let rules = DomainRuleSet::from_rules(domain_salt, &active);
+            LoopbackFilterProxy::start(0, rules, true).ok().map(Arc::new)
+        } else {
+            None
+        };
+        let running_names = if start_live_runtime {
+            list_running_processes()
+                .into_iter()
+                .map(|p| p.exe_name.to_ascii_lowercase())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
+        let stale_fast = if start_live_runtime {
+            has_stale_shield_state_fast()
+        } else {
+            false
+        };
+        let (status_line, status_is_err) = if !start_live_runtime {
+            ("Snapshot preview mode".into(), false)
+        } else if is_admin && stale_fast {
+            ("Checking previous Shield state...".into(), false)
+        } else {
+            let px = proxy
+                .as_ref()
+                .map(|p| format!("127.0.0.1:{}", p.addr().port()))
+                .unwrap_or_else(|| "off".into());
+            if is_admin && is_installed_protected() {
+                (format!("Admin No-UAC armed · Loopback {px} · Protected install"), false)
+            } else if is_admin {
+                (format!("Admin armed · Loopback {px} · Ready for Live Shield"), false)
+            } else {
+                ("Standard mode · Click Lock Now (UAC) to engage OS blocking".into(), false)
+            }
+        };
+
+        let watch_cfg = Arc::new(Mutex::new(WatchCfg {
+            apps: apps.clone(),
+            sites: sites.clone(),
+        }));
+
+        Self {
+            is_admin,
+            subtab: ShieldSubTab::Apps,
+            shield_locked: false,
+            strict_ip_block,
+            strict_browser_policy,
+            apps,
+            sites,
+            app_scroll: 0,
+            site_scroll: 0,
+            running_names,
+            proxy,
+            adding_site: false,
+            site_input: String::new(),
+            pin_mode: None,
+            pin_input: String::new(),
+            pin_pending_new: String::new(),
+            pin_fail_count: 0,
+            pin_lockout_until: None,
+            stale_state_cached: stale_fast,
+            bg_busy: false,
+            bg_op_is_lock: None,
+            pending_shield_op: None,
+            bg_result: Arc::new(Mutex::new(None)),
+            domain_salt,
+            last_scan_summary: "Click 'Scan Tabs' to inspect open browser windows.".into(),
+            status_line,
+            status_is_err,
+            skip_cleanup_on_exit: false,
+            watch_cfg,
+            watch_stop: None,
+            watch_done: None,
+            watch_thread: None,
+        }
+    }
+
+    pub fn sync_cfg(&self) {
+        if let Ok(mut g) = self.watch_cfg.lock() {
+            g.apps = self.apps.clone();
+            g.sites = self.sites.clone();
+        }
+        let _ = save_shield_rules(
+            &self.apps,
+            &self.sites,
+            self.strict_ip_block,
+            self.strict_browser_policy,
+        );
+        if self.shield_locked {
+            if let Some(ref px) = self.proxy {
+                let active: Vec<SiteRuleDisplay> =
+                    self.sites.iter().filter(|s| s.enabled).cloned().collect();
+                px.update_rules(DomainRuleSet::from_rules(self.domain_salt, &active));
+            }
+        }
+    }
+
+    pub fn start_watchdog(&mut self) {
+        self.stop_watchdog();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let done_bg = done.clone();
+        let cfg_arc = self.watch_cfg.clone();
+        let salt = self.domain_salt;
+        let handle = thread::spawn(move || {
+            lower_worker_thread_priority();
+            struct DoneGuard(Arc<AtomicBool>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _done_guard = DoneGuard(done_bg);
+            let mut tick = 0u32;
+            let mut avail_mb = available_phys_ram_bytes() / (1024 * 1024);
+            while !stop_bg.load(Ordering::Relaxed) {
+                if tick % 10 == 0 {
+                    avail_mb = available_phys_ram_bytes() / (1024 * 1024);
+                }
+                let low_kernel = is_system_low_memory();
+                let (sleep_slices, tab_mod) = if low_kernel || avail_mb < 512 {
+                    (25usize, 3u32) // ~1.5s apps, ~4.5s tabs
+                } else if avail_mb < 1024 {
+                    (15usize, 3u32) // ~900ms apps, ~2.7s tabs
+                } else {
+                    (8usize, 3u32) // ~480ms apps, ~1.4s tabs
+                };
+                let cfg = cfg_arc.lock().ok().map(|g| g.clone());
+                if let Some(cfg) = cfg {
+                    let _ = terminate_guarded_apps(&cfg.apps, 80);
+                    if tick % tab_mod == 0 && !stop_bg.load(Ordering::Relaxed) {
+                        let active_sites: Vec<SiteRuleDisplay> =
+                            cfg.sites.iter().filter(|s| s.enabled).cloned().collect();
+                        if !active_sites.is_empty() {
+                            let rules = DomainRuleSet::from_rules(salt, &active_sites);
+                            let scans = scan_open_browser_windows_fast(&rules);
+                            if !stop_bg.load(Ordering::Relaxed) {
+                                let _ = close_matching_browser_windows(&scans);
+                            }
+                        }
+                    }
+                }
+                tick = tick.wrapping_add(1);
+                for _ in 0..sleep_slices {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(60));
+                }
+            }
+        });
+        self.watch_stop = Some(stop);
+        self.watch_done = Some(done);
+        self.watch_thread = Some(handle);
+    }
+
+    pub fn stop_watchdog(&mut self) {
+        if let Some(ref s) = self.watch_stop {
+            s.store(true, Ordering::Relaxed);
+        }
+        let done = self.watch_done.take();
+        if let Some(h) = self.watch_thread.take() {
+            let mut finished = done.is_none();
+            if let Some(ref flag) = done {
+                for _ in 0..40 {
+                    if flag.load(Ordering::Acquire) {
+                        finished = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+            if finished {
+                let _ = h.join();
+            } else {
+                drop(h);
+            }
+        }
+        self.watch_stop = None;
+    }
+
+    pub fn release_on_exit(&mut self) {
+        self.stop_watchdog();
+        if !self.skip_cleanup_on_exit
+            && self.is_admin
+            && (self.shield_locked || has_active_wfp_session() || has_pending_recovery())
+        {
+            log_shield_event("EXIT_RELEASE", "releasing Shield on process exit");
+            let _ = release_live_lock(self.proxy.as_deref());
+            self.shield_locked = false;
+        }
+    }
+
+    /// Drains any finished non-blocking Shield background job (`ReloadBrowsers` / `ScanBrowsers` / lock / unlock).
+    /// Returns the completed `BgShieldOutcome` so callers can sync UI status and HUD state.
+    pub fn poll_bg_result(&mut self) -> Option<BgShieldOutcome> {
+        let taken = self.bg_result.lock().ok().and_then(|mut g| g.take());
+        let outcome = taken?;
+        self.bg_busy = false;
+        self.bg_op_is_lock = None;
+        match &outcome {
+            BgShieldOutcome::Reloaded(res) => match res {
+                Ok(msg) => {
+                    self.status_line = msg.clone();
+                    self.status_is_err = false;
+                }
+                Err(e) => {
+                    self.status_line = e.clone();
+                    self.status_is_err = true;
+                }
+            },
+            BgShieldOutcome::Scanned(summary) => {
+                self.last_scan_summary = summary.clone();
+                self.status_line = summary.clone();
+                self.status_is_err = false;
+            }
+            BgShieldOutcome::AppsDetected(found) => {
+                if self.shield_locked {
+                    self.status_line = format!("{} running process(es)", self.running_names.len());
+                    self.status_is_err = false;
+                } else {
+                    let mut added = 0usize;
+                    for cand in found {
+                        let dup = self.apps.iter().any(|e| {
+                            (e.uwp_pfn.is_some()
+                                && e.uwp_pfn
+                                    .as_deref()
+                                    .zip(cand.uwp_pfn.as_deref())
+                                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
+                                || (e.exe_path.contains('\\')
+                                    && cand.exe_path.contains('\\')
+                                    && e.exe_path.eq_ignore_ascii_case(&cand.exe_path))
+                                || e.label.eq_ignore_ascii_case(&cand.label)
+                        });
+                        if !dup {
+                            self.apps.push(cand.clone());
+                            added += 1;
+                        }
+                    }
+                    if added > 0 {
+                        self.sync_cfg();
+                    }
+                    self.status_line = if added > 0 {
+                        format!(
+                            "Detected +{added} app(s) (OFF by default) · {} running",
+                            self.running_names.len()
+                        )
+                    } else {
+                        format!(
+                            "All detected apps already listed · {} running",
+                            self.running_names.len()
+                        )
+                    };
+                    self.status_is_err = false;
+                }
+            }
+            BgShieldOutcome::Unlocked(res) => match res {
+                Ok(msg) => {
+                    self.shield_locked = false;
+                    self.stale_state_cached = has_stale_shield_state_fast();
+                    self.status_line = msg.clone();
+                    self.status_is_err = false;
+                }
+                Err(e) => {
+                    self.stale_state_cached = has_stale_shield_state_fast();
+                    self.status_line = e.clone();
+                    self.status_is_err = true;
+                }
+            },
+            BgShieldOutcome::Locked(res) => match res {
+                Ok(msg) => {
+                    self.shield_locked = true;
+                    self.pin_mode = None;
+                    self.pin_input.zeroize();
+                    self.pin_pending_new.zeroize();
+                    self.stale_state_cached = true;
+                    if self.pending_shield_op != Some(false) {
+                        self.start_watchdog();
+                    }
+                    self.status_line = msg.clone();
+                    self.status_is_err = false;
+                }
+                Err(e) => {
+                    self.shield_locked = false;
+                    self.stale_state_cached = has_stale_shield_state_fast();
+                    self.status_line = format!("Shield lock rolled back: {e}");
+                    self.status_is_err = true;
+                }
+            },
+        }
+        self.refresh_running();
+        if let Some(want_lock) = self.pending_shield_op.take() {
+            if want_lock {
+                let _ = self.start_bg_lock_with_trigger("queued");
+            } else {
+                let _ = self.start_bg_unlock_with_trigger("queued");
+            }
+        }
+        Some(outcome)
+    }
+
+    pub fn start_bg_unlock(&mut self) -> Result<(), String> {
+        self.start_bg_unlock_with_trigger("user_or_sync")
+    }
+
+    /// Non-blocking Shield unlock for the Win32 UI thread (<1ms return): signals watchdog stop
+    /// immediately and joins/reverts OS locks on a background thread so UI never hangs at 96%.
+    /// If another background Shield task is in flight, queues the unlock so transitions are never dropped.
+    pub fn start_bg_unlock_with_trigger(&mut self, trigger: &str) -> Result<(), String> {
+        if !self.is_admin {
+            return Err("Admin elevation required to unlock OS Shield".into());
+        }
+        if self.bg_busy {
+            self.pending_shield_op = Some(false);
+            self.status_line = "Unlock queued (finishing current Shield task)...".into();
+            self.status_is_err = false;
+            log_shield_event("UNLOCK_QUEUED", trigger);
+            return Ok(());
+        }
+        self.pending_shield_op = None;
+        if !self.shield_locked && !has_stale_shield_state_fast() {
+            self.stale_state_cached = false;
+            return Ok(());
+        }
+        log_shield_event("UNLOCK_TRIGGER", trigger);
+        // Detach watchdog handle & stop flag immediately (0ms wait on UI thread!).
+        if let Some(ref s) = self.watch_stop {
+            s.store(true, Ordering::Relaxed);
+        }
+        let old_stop = self.watch_stop.take();
+        let old_done = self.watch_done.take();
+        let old_thread = self.watch_thread.take();
+        self.bg_busy = true;
+        self.bg_op_is_lock = Some(false);
+        self.status_line = "Unblocking Shield & reverting OS locks...".into();
+        self.status_is_err = false;
+        let slot = self.bg_result.clone();
+        let px = self.proxy.clone();
+        thread::spawn(move || {
+            if let Some(ref s) = old_stop {
+                s.store(true, Ordering::Relaxed);
+            }
+            if let Some(h) = old_thread {
+                let mut done_ok = old_done.is_none();
+                if let Some(ref flag) = old_done {
+                    for _ in 0..40 {
+                        if flag.load(Ordering::Acquire) {
+                            done_ok = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                if done_ok {
+                    let _ = h.join();
+                } else {
+                    drop(h);
+                }
+            }
+            let res = release_live_lock(px.as_deref());
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(BgShieldOutcome::Unlocked(res));
+            }
+        });
+        Ok(())
+    }
+
+    pub fn start_bg_lock(&mut self) -> Result<(), String> {
+        self.start_bg_lock_with_trigger("user_or_sync")
+    }
+
+    /// Non-blocking Shield lock for the Win32 UI thread (<1ms return).
+    /// If another background Shield task is in flight, queues the lock so transitions are never dropped.
+    pub fn start_bg_lock_with_trigger(&mut self, trigger: &str) -> Result<(), String> {
+        if !self.is_admin {
+            self.status_line = "Shield needs Admin No-UAC (run Install-Flock-AutoNoUAC.ps1)".into();
+            self.status_is_err = true;
+            return Err("Shield needs Admin elevation (run Install-Flock-AutoNoUAC.ps1)".into());
+        }
+        if self.bg_busy {
+            self.pending_shield_op = Some(true);
+            self.status_line = "Lock queued (finishing current Shield task)...".into();
+            self.status_is_err = false;
+            log_shield_event("LOCK_QUEUED", trigger);
+            return Ok(());
+        }
+        self.pending_shield_op = None;
+        if self.shield_locked {
+            return Ok(());
+        }
+        self.sync_cfg();
+        log_shield_event("LOCK_TRIGGER", trigger);
+        let Ok(self_exe) = std::env::current_exe() else {
+            return Err("Cannot locate executable path".into());
+        };
+        if self.proxy.is_none() {
+            let active: Vec<SiteRuleDisplay> =
+                self.sites.iter().filter(|s| s.enabled).cloned().collect();
+            let rules = DomainRuleSet::from_rules(self.domain_salt, &active);
+            self.proxy = LoopbackFilterProxy::start(0, rules, true).ok().map(Arc::new);
+        }
+        let Some(px) = self.proxy.clone() else {
+            return Err("Loopback filter proxy unavailable".into());
+        };
+        let apps = self.apps.clone();
+        let sites = self.sites.clone();
+        let strict_ip = self.strict_ip_block;
+        let strict_pol = self.strict_browser_policy;
+        let slot = self.bg_result.clone();
+        self.bg_busy = true;
+        self.bg_op_is_lock = Some(true);
+        self.status_line = "Engaging live Shield locks...".into();
+        self.status_is_err = false;
+        thread::spawn(move || {
+            let res = engage_live_lock(&apps, &sites, &self_exe, &px, strict_ip, strict_pol).map(|rep| {
+                let warn_tail = rep
+                    .warnings
+                    .first()
+                    .map(|w| format!(" · Warn: {w}"))
+                    .unwrap_or_default();
+                format!(
+                    "LIVE · {} apps · {} IFEO/{} NTFS · {} tabs · {} WFP · {} notif m/{} c (:{port}){warn_tail}",
+                    rep.apps_killed,
+                    rep.ifeo_count,
+                    rep.ntfs_count,
+                    rep.tabs_closed,
+                    rep.wfp_filters_count,
+                    rep.notifs_muted,
+                    rep.notifs_cleared,
+                    port = rep.proxy_port
+                )
+            });
+            let skip_rollback = matches!(
+                &res,
+                Err(e)
+                    if e.starts_with("Enable at least one app")
+                        || e.starts_with("Admin elevation")
+            );
+            if let Err(ref err_s) = res {
+                log_shield_event("LOCK_ERR", err_s);
+                if !skip_rollback {
+                    log_shield_event("LOCK_ROLLBACK", err_s);
+                    let _ = release_live_lock(Some(&px));
+                }
+            }
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(BgShieldOutcome::Locked(res));
+            }
+        });
+        Ok(())
+    }
+
+    pub fn is_capturing_text(&self) -> bool {
+        self.adding_site || self.pin_mode.is_some()
+    }
+
+    pub fn refresh_running(&mut self) {
+        self.running_names = list_running_processes()
+            .into_iter()
+            .map(|p| p.exe_name.to_ascii_lowercase())
+            .collect();
+        self.stale_state_cached = has_stale_shield_state_fast();
+    }
+}
+
+impl Drop for ShieldState {
+    fn drop(&mut self) {
+        self.pin_input.zeroize();
+        self.pin_pending_new.zeroize();
+        self.stop_watchdog();
+    }
+}
+
+pub fn handle_shield_char(st: &mut ShieldState, ch: char) -> bool {
+    if st.pin_mode.is_some() {
+        if ch.is_ascii_graphic() || ch == ' ' {
+            if st.pin_input.len() < 32 {
+                st.pin_input.push(ch);
+            }
+            return true;
+        }
+        return false;
+    }
+    if st.adding_site {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '/' | ':' | '?' | '=' | '&' | '_') {
+            if st.site_input.len() < 128 {
+                st.site_input.push(ch.to_ascii_lowercase());
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub fn handle_shield_keydown(st: &mut ShieldState, hwnd: HWND, vk: u32) -> bool {
+    if st.pin_mode.is_some() {
+        match vk {
+            0x08 => {
+                st.pin_input.pop();
+                return true;
+            }
+            0x1B => {
+                st.pin_mode = None;
+                st.pin_input.zeroize();
+                st.pin_pending_new.zeroize();
+                return true;
+            }
+            0x0D => {
+                submit_shield_pin(st);
+                return true;
+            }
+            _ => return true,
+        }
+    }
+    if st.adding_site {
+        match vk {
+            0x08 => {
+                st.site_input.pop();
+                return true;
+            }
+            0x1B => {
+                st.adding_site = false;
+                st.site_input.clear();
+                return true;
+            }
+            0x0D => {
+                submit_add_site(st);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    let _ = hwnd;
+    false
+}
+
+fn perform_unlock(st: &mut ShieldState) {
+    if let Err(e) = st.start_bg_unlock() {
+        st.status_line = e;
+        st.status_is_err = true;
+    }
+}
+
+fn check_pin_lockout(st: &ShieldState) -> Option<u64> {
+    st.pin_lockout_until.and_then(|until| {
+        let now = Instant::now();
+        if until > now {
+            Some((until - now).as_secs().max(1))
+        } else {
+            None
+        }
+    })
+}
+
+fn record_pin_fail(st: &mut ShieldState) -> String {
+    st.pin_fail_count = st.pin_fail_count.saturating_add(1);
+    let secs = if st.pin_fail_count >= 9 {
+        30
+    } else if st.pin_fail_count >= 6 {
+        15
+    } else if st.pin_fail_count >= 3 {
+        5
+    } else {
+        0
+    };
+    if secs > 0 {
+        st.pin_lockout_until = Some(Instant::now() + Duration::from_secs(secs));
+        format!("Incorrect Shield PIN — wait {secs}s")
+    } else {
+        "Incorrect Shield PIN".into()
+    }
+}
+
+fn submit_shield_pin(st: &mut ShieldState) {
+    let Some(mode) = st.pin_mode else { return };
+    if matches!(mode, ShieldPinMode::VerifyUnlock | ShieldPinMode::VerifyClearPin) {
+        if let Some(wait) = check_pin_lockout(st) {
+            st.pin_input.zeroize();
+            st.status_line = format!("Too many tries — wait {wait}s");
+            st.status_is_err = true;
+            return;
+        }
+    }
+    let mut val = std::mem::take(&mut st.pin_input);
+    match mode {
+        ShieldPinMode::SetPin => {
+            if val.len() < 4 {
+                st.status_line = "Shield PIN must be at least 4 characters".into();
+                st.status_is_err = true;
+            } else if val != val.trim() {
+                st.status_line = "Avoid leading or trailing spaces in Shield PIN".into();
+                st.status_is_err = true;
+            } else {
+                st.pin_pending_new.zeroize();
+                st.pin_pending_new = std::mem::take(&mut val);
+                st.pin_mode = Some(ShieldPinMode::SetPinConfirm);
+                st.status_line = "Re-enter Shield PIN to confirm".into();
+                st.status_is_err = false;
+            }
+        }
+        ShieldPinMode::SetPinConfirm => {
+            if val != st.pin_pending_new {
+                st.pin_pending_new.zeroize();
+                st.pin_mode = Some(ShieldPinMode::SetPin);
+                st.status_line = "PINs did not match — try setting again".into();
+                st.status_is_err = true;
+            } else {
+                let res = save_shield_pin(&val);
+                st.pin_pending_new.zeroize();
+                match res {
+                    Ok(()) => {
+                        st.pin_mode = None;
+                        st.status_line = "Shield PIN saved (extra lock on quit/unlock)".into();
+                        st.status_is_err = false;
+                    }
+                    Err(e) => {
+                        st.pin_mode = Some(ShieldPinMode::SetPin);
+                        st.status_line = e;
+                        st.status_is_err = true;
+                    }
+                }
+            }
+        }
+        ShieldPinMode::VerifyUnlock => {
+            if verify_shield_pin(&val) {
+                st.pin_fail_count = 0;
+                st.pin_lockout_until = None;
+                st.pin_mode = None;
+                perform_unlock(st);
+            } else {
+                st.status_line = record_pin_fail(st);
+                st.status_is_err = true;
+            }
+        }
+        ShieldPinMode::VerifyClearPin => {
+            if verify_shield_pin(&val) {
+                st.pin_fail_count = 0;
+                st.pin_lockout_until = None;
+                match clear_shield_pin() {
+                    Ok(()) => {
+                        st.pin_mode = None;
+                        st.status_line = "Shield PIN guard removed".into();
+                        st.status_is_err = false;
+                    }
+                    Err(e) => {
+                        st.status_line = e;
+                        st.status_is_err = true;
+                    }
+                }
+            } else {
+                st.status_line = record_pin_fail(st);
+                st.status_is_err = true;
+            }
+        }
+    }
+    val.zeroize();
+}
+
+fn submit_add_site(st: &mut ShieldState) {
+    if st.shield_locked {
+        st.status_line = "Unlock Shield before adding sites".into();
+        st.status_is_err = true;
+        return;
+    }
+    let Some(clean) = normalize_host(&st.site_input) else {
+        st.status_line = "Enter a valid domain (e.g. youtube.com)".into();
+        st.status_is_err = true;
+        return;
+    };
+    if !is_valid_hosts_sinkhole_domain(&clean) {
+        st.status_line = "Domain invalid or reserved (localhost/IP/update blocked)".into();
+        st.status_is_err = true;
+        return;
+    }
+    if st.sites.iter().any(|s| s.domain.eq_ignore_ascii_case(&clean)) {
+        st.status_line = format!("{clean} is already in Websites");
+        st.status_is_err = true;
+        return;
+    }
+    let lbl = clean.split('.').next().unwrap_or(&clean);
+    let mut chs = lbl.chars();
+    let title = match chs.next() {
+        Some(f) => format!("{}{}", f.to_ascii_uppercase(), chs.as_str()),
+        None => clean.clone(),
+    };
+    st.sites.push(SiteRuleDisplay {
+        label: title,
+        domain: clean.clone(),
+        title_hints: vec![lbl.to_string()],
+        enabled: true,
+    });
+    st.adding_site = false;
+    st.site_input.clear();
+    st.sync_cfg();
+    st.status_line = format!("Added {clean} (armed)");
+    st.status_is_err = false;
+}
+
+fn pick_exe_file(hwnd: HWND) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 1024];
+    let filter: Vec<u16> = "Executables (*.exe)\0*.exe\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = wide("Choose application to guard with FLOCK Shield");
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let p = PathBuf::from(String::from_utf16_lossy(&buf[..end]));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Returns `Some(true)` if the main window should close cleanly because an elevated relaunch was triggered.
+pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction) -> bool {
+    match act {
+        ShieldAction::SwitchSubTab(tb) => {
+            st.subtab = tb;
+            st.adding_site = false;
+        }
+        ShieldAction::Scroll(delta) => {
+            match st.subtab {
+                ShieldSubTab::Apps => {
+                    if delta > 0 {
+                        st.app_scroll = st.app_scroll.saturating_add(1);
+                    } else {
+                        st.app_scroll = st.app_scroll.saturating_sub(1);
+                    }
+                }
+                ShieldSubTab::Websites => {
+                    if delta > 0 {
+                        st.site_scroll = st.site_scroll.saturating_add(1);
+                    } else {
+                        st.site_scroll = st.site_scroll.saturating_sub(1);
+                    }
+                }
+                ShieldSubTab::Safety => {}
+            }
+        }
+        ShieldAction::ToggleLockState => {
+            if !st.shield_locked {
+                if !st.is_admin {
+                    st.sync_cfg();
+                    match relaunch_elevated(hwnd, "--gui --shield-autolock") {
+                        Ok(()) => {
+                            st.skip_cleanup_on_exit = true;
+                            return true;
+                        }
+                        Err(e) => {
+                            st.status_line = e;
+                            st.status_is_err = true;
+                        }
+                    }
+                    return false;
+                }
+                if let Err(e) = st.start_bg_lock() {
+                    st.status_line = e;
+                    st.status_is_err = true;
+                }
+            } else if has_shield_pin() {
+                st.subtab = ShieldSubTab::Safety;
+                st.pin_mode = Some(ShieldPinMode::VerifyUnlock);
+                st.pin_input.zeroize();
+                st.status_line = "Enter Shield PIN and press Enter to unlock".into();
+                st.status_is_err = false;
+            } else {
+                perform_unlock(st);
+            }
+            st.refresh_running();
+        }
+        ShieldAction::ToggleApp(idx) => {
+            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) {
+                st.status_line = "Unlock Shield first before editing apps".into();
+                st.status_is_err = true;
+                return false;
+            }
+            if let Some(a) = st.apps.get_mut(idx) {
+                a.enabled = !a.enabled;
+            }
+            st.sync_cfg();
+        }
+        ShieldAction::ToggleSite(idx) => {
+            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) {
+                st.status_line = "Unlock Shield first before editing sites".into();
+                st.status_is_err = true;
+                return false;
+            }
+            if let Some(s) = st.sites.get_mut(idx) {
+                s.enabled = !s.enabled;
+            }
+            st.sync_cfg();
+        }
+        ShieldAction::RemoveApp(idx) => {
+            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) || has_pending_recovery() {
+                st.status_line = "Unblock / unlock Shield before removing apps".into();
+                st.status_is_err = true;
+                return false;
+            }
+            if idx < st.apps.len() {
+                let removed = st.apps.remove(idx);
+                if st.is_admin {
+                    cleanup_single_app_leftovers(&removed);
+                }
+                st.app_scroll = st.app_scroll.min(st.apps.len().saturating_sub(1));
+                st.sync_cfg();
+                st.status_line = format!("Removed {} & cleaned leftover locks", removed.label);
+                st.status_is_err = false;
+            }
+        }
+        ShieldAction::RemoveSite(idx) => {
+            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) || has_pending_recovery() {
+                st.status_line = "Unblock / unlock Shield before removing sites".into();
+                st.status_is_err = true;
+                return false;
+            }
+            if idx < st.sites.len() {
+                let removed = st.sites.remove(idx);
+                st.site_scroll = st.site_scroll.min(st.sites.len().saturating_sub(1));
+                st.sync_cfg();
+                st.status_line = format!("Removed {}", removed.domain);
+                st.status_is_err = false;
+            }
+        }
+        ShieldAction::RefreshApps => {
+            st.refresh_running();
+            if st.shield_locked || st.bg_busy {
+                st.status_line = format!("Refreshed · {} running process(es)", st.running_names.len());
+                st.status_is_err = false;
+                return false;
+            }
+            st.bg_busy = true;
+            st.status_line = format!("Detecting installed apps · {} running...", st.running_names.len());
+            st.status_is_err = false;
+            let existing = st.apps.clone();
+            let slot = st.bg_result.clone();
+            thread::spawn(move || {
+                let start_apps = crate::shield::notif_guard::discover_start_app_aumids();
+                let found = discover_system_apps(&existing, &start_apps);
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(BgShieldOutcome::AppsDetected(found));
+                }
+            });
+        }
+        ShieldAction::AddAppExe => {
+            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) {
+                st.status_line = "Unlock Shield before adding apps".into();
+                st.status_is_err = true;
+                return false;
+            }
+            if let Some(p) = pick_exe_file(hwnd) {
+                if !is_safe_exe_restore_path(&p) {
+                    st.status_line = "Refused system/critical/UNC/reparse executable".into();
+                    st.status_is_err = true;
+                    return false;
+                }
+                let p_str = p.to_string_lossy().to_string();
+                if st.apps.iter().any(|a| a.exe_path.eq_ignore_ascii_case(&p_str)) {
+                    st.status_line = "Application already in list".into();
+                    st.status_is_err = true;
+                    return false;
+                }
+                let lbl = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Custom App")
+                    .to_string();
+                st.apps.push(AppRuleDisplay {
+                    label: lbl.clone(),
+                    exe_path: p_str,
+                    uwp_pfn: None,
+                    enabled: true,
+                });
+                st.sync_cfg();
+                st.status_line = format!("Added {lbl} (armed)");
+                st.status_is_err = false;
+            }
+        }
+        ShieldAction::ToggleAddSiteInput => {
+            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) {
+                st.status_line = "Unlock Shield before adding sites".into();
+                st.status_is_err = true;
+                return false;
+            }
+            st.adding_site = !st.adding_site;
+            st.site_input.clear();
+        }
+        ShieldAction::SubmitAddSite => submit_add_site(st),
+        ShieldAction::ScanBrowsers => {
+            if st.bg_busy {
+                return false;
+            }
+            let active: Vec<SiteRuleDisplay> = st.sites.iter().filter(|s| s.enabled).cloned().collect();
+            let salt = st.domain_salt;
+            let slot = st.bg_result.clone();
+            st.bg_busy = true;
+            st.bg_op_is_lock = None;
+            st.status_line = "Scanning open browser windows...".into();
+            st.status_is_err = false;
+            thread::spawn(move || {
+                let rules = DomainRuleSet::from_rules(salt, &active);
+                let scans = scan_open_browser_windows(&rules);
+                let hits = scans.iter().filter(|s| !s.matched_rules.is_empty()).count();
+                let first = scans
+                    .first()
+                    .map(|s| format!("{} ({})", s.process_name, s.active_url.as_deref().unwrap_or("-")))
+                    .unwrap_or_else(|| "none".into());
+                let summary = format!(
+                    "Scanned {} window(s) · {} match(es) · first: {first}",
+                    scans.len(),
+                    hits
+                );
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(BgShieldOutcome::Scanned(summary));
+                }
+            });
+        }
+        ShieldAction::ToggleStrictIpBlock => {
+            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) {
+                st.status_line = "Unlock Shield before changing CDN IP Block".into();
+                st.status_is_err = true;
+                return false;
+            }
+            st.strict_ip_block = !st.strict_ip_block;
+            st.sync_cfg();
+            st.status_line = if st.strict_ip_block {
+                "CDN IP Block ON (skips shared Cloudflare/Fastly; Meta ASNs shared)".into()
+            } else {
+                "CDN IP Block Safe Off (SNI + ProxySettings + DoH/WPAD + WFP)".into()
+            };
+            st.status_is_err = false;
+        }
+        ShieldAction::ToggleStrictBrowserPolicy => {
+            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) {
+                st.status_line = "Unlock Shield before changing Policy Lock".into();
+                st.status_is_err = true;
+                return false;
+            }
+            st.strict_browser_policy = !st.strict_browser_policy;
+            st.sync_cfg();
+            st.status_line = if st.strict_browser_policy {
+                "Policy Lock ON: URLBlocklist + ProxySettings (click Reload Browsers after unlock)".into()
+            } else {
+                "Instant Revert ON: hosts + WinINET + WFP (unlocks cleanly without browser restart)".into()
+            };
+            st.status_is_err = false;
+        }
+        ShieldAction::TriggerPinSetupOrClear => {
+            if has_shield_pin() {
+                st.pin_mode = Some(ShieldPinMode::VerifyClearPin);
+                st.status_line = "Enter current Shield PIN to remove guard".into();
+            } else {
+                st.pin_mode = Some(ShieldPinMode::SetPin);
+                st.status_line = "Set a 4+ character Shield PIN and press Enter".into();
+            }
+            st.pin_input.zeroize();
+            st.status_is_err = false;
+        }
+        ShieldAction::CancelPinPrompt => {
+            st.pin_mode = None;
+            st.pin_input.zeroize();
+            st.pin_pending_new.zeroize();
+        }
+        ShieldAction::SubmitPinPrompt => submit_shield_pin(st),
+        ShieldAction::ReloadBrowsers => {
+            if st.shield_locked {
+                st.status_line = "Unlock Shield first before reloading browsers".into();
+                st.status_is_err = true;
+                return false;
+            }
+            if st.bg_busy {
+                return false;
+            }
+            st.bg_busy = true;
+            st.bg_op_is_lock = None;
+            st.status_line = "Reloading browsers & clearing policy cache...".into();
+            st.status_is_err = false;
+            let slot = st.bg_result.clone();
+            thread::spawn(move || {
+                let res = restart_chromium_browsers_gracefully();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(BgShieldOutcome::Reloaded(res));
+                }
+            });
+        }
+        ShieldAction::ForceCleanup => {
+            if st.shield_locked && has_shield_pin() {
+                st.subtab = ShieldSubTab::Safety;
+                st.pin_mode = Some(ShieldPinMode::VerifyUnlock);
+                st.pin_input.zeroize();
+                st.status_line = "Enter Shield PIN to run reset & unlock".into();
+                st.status_is_err = false;
+                return false;
+            }
+            if !st.is_admin {
+                match relaunch_elevated(hwnd, "--cleanup") {
+                    Ok(()) => {
+                        st.status_line = "Elevated cleanup launched".into();
+                        st.status_is_err = false;
+                    }
+                    Err(e) => {
+                        st.status_line = e;
+                        st.status_is_err = true;
+                    }
+                }
+            } else {
+                perform_unlock(st);
+            }
+        }
+    }
+    false
+}
+
+fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+    RECT { left, top, right, bottom }
+}
+
+pub fn paint_shield_tab(
+    st: &mut ShieldState,
+    c: &Canvas,
+    fonts: &FontPack,
+    rc: RECT,
+    hits: &mut Vec<(RECT, ShieldAction)>,
+) {
+    c.draw_glass_card(rc, 16.0, COL_CARD_TOP, COL_CARD_BOT, COL_BORDER, true);
+    let pad = 12;
+    let x0 = rc.left + pad;
+    let x1 = rc.right - pad;
+    let cw = x1 - x0;
+
+    // Header bar with live lock toggle
+    let hy = rc.top + 10;
+    let (badge, b_fg, b_bg) = if st.bg_busy && st.bg_op_is_lock == Some(true) {
+        ("LOCKING...", COL_AMBER, COL_AMBER_GLOW)
+    } else if st.bg_busy && st.bg_op_is_lock == Some(false) {
+        ("UNLOCKING...", COL_SKY, COL_SEALED_GLOW)
+    } else if st.shield_locked {
+        ("LIVE LOCKED", COL_ROSE, COL_ROSE_GLOW)
+    } else if st.stale_state_cached {
+        ("STALE LOCKS", COL_AMBER, COL_AMBER_BORDER)
+    } else if st.is_admin && is_installed_protected() {
+        ("ADMIN NO-UAC", COL_EMERALD, COL_EMERALD_GLOW)
+    } else if st.is_admin {
+        ("ADMIN ARMED", COL_EMERALD, COL_EMERALD_GLOW)
+    } else {
+        ("READY (UAC)", COL_SEALED_INK, COL_SEALED_GLOW)
+    };
+    c.draw_text(fonts.f_bold, COL_TEXT, r(x0 + 2, hy, x0 + 132, hy + 24), "SHIELD GUARD", 0, 1, true);
+    c.draw_pill_badge(r(x0 + 2, hy + 24, x0 + 114, hy + 42), fonts.f_small, badge, b_fg, b_bg, b_fg);
+
+    if st.bg_busy && st.bg_op_is_lock.is_some() {
+        let busy_lbl = if st.bg_op_is_lock == Some(true) {
+            "Locking..."
+        } else {
+            "Unlocking..."
+        };
+        let btn_rc = r(x1 - 154, hy + 3, x1, hy + 41);
+        c.draw_glass_card(btn_rc, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER_STRONG, false);
+        c.draw_text(fonts.f_bold, COL_MUTED, btn_rc, busy_lbl, 1, 1, true);
+    } else if !st.shield_locked && st.stale_state_cached {
+        let ubtn = r(x1 - 246, hy + 3, x1 - 134, hy + 41);
+        c.draw_glass_card(ubtn, 10.0, COL_AMBER, COL_AMBER_BORDER, COL_AMBER_BORDER, false);
+        c.draw_text(fonts.f_bold, COL_WHITE, ubtn, "Unblock OS", 1, 1, true);
+        hits.push((ubtn, ShieldAction::ForceCleanup));
+        let lbtn = r(x1 - 128, hy + 3, x1, hy + 41);
+        c.draw_glass_card(lbtn, 10.0, COL_EMERALD_FILL_TOP, COL_EMERALD, COL_EMERALD, false);
+        c.draw_text(fonts.f_bold, COL_WHITE, lbtn, if st.is_admin { "Lock (LIVE)" } else { "Lock (UAC)" }, 1, 1, true);
+        hits.push((lbtn, ShieldAction::ToggleLockState));
+    } else {
+        let btn_lbl = if st.shield_locked {
+            "Unblock Shield"
+        } else if st.is_admin {
+            "Lock Shield (LIVE)"
+        } else {
+            "Lock Now (UAC)"
+        };
+        let btn_rc = r(x1 - 154, hy + 3, x1, hy + 41);
+        c.draw_glass_card(
+            btn_rc,
+            10.0,
+            if st.shield_locked { COL_AMBER } else { COL_EMERALD_FILL_TOP },
+            if st.shield_locked { COL_AMBER_BORDER } else { COL_EMERALD },
+            if st.shield_locked { COL_AMBER_BORDER } else { COL_EMERALD },
+            false,
+        );
+        c.draw_text(fonts.f_bold, COL_WHITE, btn_rc, btn_lbl, 1, 1, true);
+        hits.push((btn_rc, ShieldAction::ToggleLockState));
+    }
+
+    // Sub-tabs: Apps | Websites | Safety
+    let sy = hy + 50;
+    let sw = (cw - 12) / 3;
+    for (i, (lbl, tb)) in [
+        ("Apps", ShieldSubTab::Apps),
+        ("Websites", ShieldSubTab::Websites),
+        ("Safety", ShieldSubTab::Safety),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tx = x0 + i as i32 * (sw + 6);
+        let tr = r(tx, sy, tx + sw, sy + 30);
+        let act = st.subtab == tb;
+        c.draw_glass_card(
+            tr,
+            8.0,
+            if act { COL_EMERALD_FILL_TOP } else { COL_INSET_TOP },
+            if act { COL_EMERALD } else { COL_INSET_TOP },
+            if act { COL_EMERALD } else { COL_BORDER },
+            false,
+        );
+        c.draw_text(fonts.f_bold, if act { COL_WHITE } else { COL_TEXT }, tr, lbl, 1, 1, true);
+        hits.push((tr, ShieldAction::SwitchSubTab(tb)));
+    }
+
+    let body = r(x0, sy + 38, x1, rc.bottom - 68);
+    match st.subtab {
+        ShieldSubTab::Apps => {
+            let list_top = body.top + 32;
+            let list_bot = body.bottom - 20;
+            let vis_rows = ((list_bot - list_top + 6) / 52).max(1) as usize;
+            let max_s = st.apps.len().saturating_sub(vis_rows);
+            if st.app_scroll > max_s {
+                st.app_scroll = max_s;
+            }
+            let enabled_cnt = st.apps.iter().filter(|a| a.enabled).count();
+            c.draw_text(
+                fonts.f_small,
+                COL_MUTED,
+                r(body.left + 2, body.top, body.right - 166, body.top + 26),
+                &format!("APPS ({enabled_cnt}/{}) · Kill + IFEO + NTFS", st.apps.len()),
+                0,
+                1,
+                true,
+            );
+            let ref_rc = r(body.right - 160, body.top, body.right - 96, body.top + 26);
+            c.draw_glass_card(ref_rc, 7.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+            c.draw_text(fonts.f_small, COL_SKY, ref_rc, "Detect", 1, 1, true);
+            hits.push((ref_rc, ShieldAction::RefreshApps));
+
+            let add_rc = r(body.right - 90, body.top, body.right, body.top + 26);
+            c.draw_glass_card(add_rc, 7.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+            c.draw_text(fonts.f_small, COL_EMERALD, add_rc, "+ Add App", 1, 1, true);
+            hits.push((add_rc, ShieldAction::AddAppExe));
+
+            let mut ry = list_top;
+            let mut drawn = 0usize;
+            for idx in st.app_scroll..st.apps.len() {
+                if ry + 46 > list_bot {
+                    break;
+                }
+                let a = &st.apps[idx];
+                let row = r(body.left, ry, body.right, ry + 46);
+                let exe_bn = Path::new(&a.exe_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                let is_run = st.running_names.iter().any(|n| {
+                    if let Some(ref bn) = exe_bn {
+                        if n == bn {
+                            return true;
+                        }
+                    }
+                    if app_target_basenames(a).iter().any(|bn| n.eq_ignore_ascii_case(bn)) {
+                        return true;
+                    }
+                    let lc = a.label.to_ascii_lowercase();
+                    (lc.contains("whatsapp") && n.contains("whatsapp"))
+                        || (lc.contains("discord") && n == "discord.exe")
+                        || (lc.contains("telegram") && n == "telegram.exe")
+                        || (lc.contains("instagram") && n.contains("instagram"))
+                        || (lc.contains("snapchat") && n.contains("snapchat"))
+                        || (lc.contains("tiktok") && n.contains("tiktok"))
+                        || (lc.contains("photos") && (n == "photos.exe" || n == "onedrive.app.exe"))
+                        || (lc.contains("snipping") && n == "snippingtool.exe")
+                        || (lc.contains("chrome") && n == "chrome.exe")
+                        || (lc.contains("brave") && n == "brave.exe")
+                        || (lc.contains("firefox") && n == "firefox.exe")
+                });
+                c.draw_glass_card(
+                    row,
+                    9.0,
+                    COL_INSET_TOP,
+                    COL_INSET_TOP,
+                    if a.enabled { COL_EMERALD } else { COL_BORDER },
+                    false,
+                );
+                let text_r = if st.shield_locked { row.right - 66 } else { row.right - 92 };
+                c.draw_text(fonts.f_bold, COL_TEXT, r(row.left + 10, row.top + 4, text_r, row.top + 23), &a.label, 0, 1, true);
+                let sub = if is_run {
+                    format!("RUNNING · {}", a.exe_path)
+                } else {
+                    a.exe_path.clone()
+                };
+                c.draw_text(fonts.f_small, if is_run { COL_AMBER } else { COL_DIM }, r(row.left + 10, row.top + 23, text_r, row.top + 42), &sub, 0, 1, true);
+                c.draw_toggle_switch(r(row.right - 56, row.top + 12, row.right - 10, row.top + 34), a.enabled);
+                hits.push((row, ShieldAction::ToggleApp(idx)));
+                if !st.shield_locked {
+                    let del_rc = r(row.right - 84, row.top + 11, row.right - 62, row.top + 35);
+                    c.draw_glass_card(del_rc, 6.0, COL_CARD_TOP, COL_CARD_TOP, COL_BORDER, false);
+                    c.draw_text(fonts.f_small, COL_ROSE, del_rc, "×", 1, 1, true);
+                    hits.push((del_rc, ShieldAction::RemoveApp(idx)));
+                }
+                ry += 52;
+                drawn += 1;
+            }
+            let first = if drawn == 0 { 0 } else { st.app_scroll + 1 };
+            let last = st.app_scroll + drawn;
+            c.draw_text(
+                fonts.f_small,
+                COL_DIM,
+                r(body.left + 2, body.bottom - 18, body.right, body.bottom),
+                &format!("Showing {first}–{last} of {} · Wheel scroll · × removes", st.apps.len()),
+                0,
+                1,
+                true,
+            );
+        }
+        ShieldSubTab::Websites => {
+            c.draw_text(
+                fonts.f_small,
+                COL_MUTED,
+                r(body.left + 2, body.top, body.right - 178, body.top + 26),
+                &format!("SITES ({}/{})", st.sites.iter().filter(|s| s.enabled).count(), st.sites.len()),
+                0,
+                1,
+                true,
+            );
+            let scan_rc = r(body.right - 172, body.top, body.right - 88, body.top + 26);
+            c.draw_glass_card(scan_rc, 7.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+            c.draw_text(fonts.f_small, COL_SKY, scan_rc, "Scan Tabs", 1, 1, true);
+            hits.push((scan_rc, ShieldAction::ScanBrowsers));
+
+            let add_rc = r(body.right - 82, body.top, body.right, body.top + 26);
+            c.draw_glass_card(add_rc, 7.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+            c.draw_text(fonts.f_small, COL_EMERALD, add_rc, if st.adding_site { "Cancel" } else { "+ Add Site" }, 1, 1, true);
+            hits.push((add_rc, ShieldAction::ToggleAddSiteInput));
+
+            let mut ry = body.top + 32;
+            if st.adding_site {
+                let ir = r(body.left, ry, body.right - 66, ry + 32);
+                c.draw_glass_card(ir, 8.0, COL_CARD_TOP, COL_INSET_TOP, COL_EMERALD, false);
+                let txt = if st.site_input.is_empty() {
+                    "Type domain e.g. youtube.com + Enter".into()
+                } else {
+                    st.site_input.clone()
+                };
+                c.draw_text(fonts.f_small, if st.site_input.is_empty() { COL_DIM } else { COL_TEXT }, r(ir.left + 8, ir.top, ir.right - 6, ir.bottom), &txt, 0, 1, true);
+                let save_rc = r(body.right - 60, ry, body.right, ry + 32);
+                c.draw_glass_card(save_rc, 8.0, COL_EMERALD_FILL_TOP, COL_EMERALD, COL_EMERALD, false);
+                c.draw_text(fonts.f_small, COL_WHITE, save_rc, "Add", 1, 1, true);
+                hits.push((save_rc, ShieldAction::SubmitAddSite));
+                ry += 38;
+            }
+
+            let list_bot = body.bottom - 22;
+            let vis_rows = ((list_bot - ry + 6) / 48).max(1) as usize;
+            let max_s = st.sites.len().saturating_sub(vis_rows);
+            if st.site_scroll > max_s {
+                st.site_scroll = max_s;
+            }
+            let mut drawn = 0usize;
+            for idx in st.site_scroll..st.sites.len() {
+                if ry + 42 > list_bot {
+                    break;
+                }
+                let s = &st.sites[idx];
+                let row = r(body.left, ry, body.right, ry + 42);
+                c.draw_glass_card(
+                    row,
+                    9.0,
+                    COL_INSET_TOP,
+                    COL_INSET_TOP,
+                    if s.enabled { COL_EMERALD } else { COL_BORDER },
+                    false,
+                );
+                let text_r = if st.shield_locked { row.right - 66 } else { row.right - 92 };
+                c.draw_text(fonts.f_bold, COL_TEXT, r(row.left + 10, row.top + 3, text_r, row.top + 21), &s.label, 0, 1, true);
+                c.draw_text(fonts.f_small, COL_DIM, r(row.left + 10, row.top + 21, text_r, row.top + 38), &format!("{} · SNI + Proxy + Hosts + Notif", s.domain), 0, 1, true);
+                c.draw_toggle_switch(r(row.right - 56, row.top + 10, row.right - 10, row.top + 32), s.enabled);
+                hits.push((row, ShieldAction::ToggleSite(idx)));
+                if !st.shield_locked {
+                    let del_rc = r(row.right - 84, row.top + 9, row.right - 62, row.top + 33);
+                    c.draw_glass_card(del_rc, 6.0, COL_CARD_TOP, COL_CARD_TOP, COL_BORDER, false);
+                    c.draw_text(fonts.f_small, COL_ROSE, del_rc, "×", 1, 1, true);
+                    hits.push((del_rc, ShieldAction::RemoveSite(idx)));
+                }
+                ry += 48;
+                drawn += 1;
+            }
+            let first = if drawn == 0 { 0 } else { st.site_scroll + 1 };
+            let last = st.site_scroll + drawn;
+            let (blk, alw) = st.proxy.as_ref().map(|p| p.stats()).unwrap_or((0, 0));
+            c.draw_text(
+                fonts.f_small,
+                COL_SKY,
+                r(body.left + 2, body.bottom - 20, body.right, body.bottom),
+                &format!("Relay: {blk} blk · {alw} ok · {first}–{last}/{}", st.sites.len()),
+                0,
+                1,
+                true,
+            );
+        }
+        ShieldSubTab::Safety => {
+            let tw3 = (cw - 12) / 3;
+            let pin_set = has_shield_pin();
+            let pin_rc = r(body.left, body.top + 2, body.left + tw3, body.top + 42);
+            c.draw_glass_card(pin_rc, 9.0, COL_INSET_TOP, COL_INSET_TOP, if pin_set { COL_EMERALD } else { COL_BORDER }, false);
+            c.draw_text(fonts.f_small, if pin_set { COL_EMERALD } else { COL_TEXT }, pin_rc, if pin_set { "Shield PIN: ON" } else { "Extra Shield PIN" }, 1, 1, true);
+            hits.push((pin_rc, ShieldAction::TriggerPinSetupOrClear));
+
+            let ip_rc = r(pin_rc.right + 6, body.top + 2, pin_rc.right + 6 + tw3, body.top + 42);
+            c.draw_glass_card(ip_rc, 9.0, COL_INSET_TOP, COL_INSET_TOP, if st.strict_ip_block { COL_AMBER_BORDER } else { COL_EMERALD }, false);
+            c.draw_text(fonts.f_small, if st.strict_ip_block { COL_AMBER } else { COL_MUTED }, ip_rc, if st.strict_ip_block { "CDN IP: ON" } else { "CDN IP: Off" }, 1, 1, true);
+            hits.push((ip_rc, ShieldAction::ToggleStrictIpBlock));
+
+            let pol_rc = r(ip_rc.right + 6, body.top + 2, body.right, body.top + 42);
+            c.draw_glass_card(pol_rc, 9.0, COL_INSET_TOP, COL_INSET_TOP, if st.strict_browser_policy { COL_AMBER_BORDER } else { COL_EMERALD }, false);
+            c.draw_text(fonts.f_small, if st.strict_browser_policy { COL_AMBER } else { COL_EMERALD }, pol_rc, if st.strict_browser_policy { "Policy: Strict" } else { "Revert: Instant" }, 1, 1, true);
+            hits.push((pol_rc, ShieldAction::ToggleStrictBrowserPolicy));
+
+            let cards = [
+                ("APPS & ANTI-BYPASS", "Kills Store/PWA/Win32 apps; IFEO + NTFS Deny + 250ms UIA2 watchdog. Removing an app cleans leftover FLOCK locks.", 68),
+                ("NOTIFICATIONS", "Mutes AUMIDs, blocks push policies & clears toasts. Mute/policy revert on unlock (cleared toasts cannot re-queue).", 74),
+                ("INSTANT REVERT & POLICY", "Default Instant Revert skips URLBlocklist/ProxySettings so unlock clears in <100ms without restarting browsers. Policy: Strict adds them (needs Reload Browsers).", 78),
+            ];
+            let mut ry = body.top + 48;
+            for (h_txt, b_txt, ch) in cards {
+                let cr = r(body.left, ry, body.right, ry + ch);
+                c.draw_glass_card(cr, 9.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+                c.draw_text(fonts.f_bold, COL_EMERALD, r(cr.left + 10, cr.top + 5, cr.right - 10, cr.top + 21), h_txt, 0, 1, true);
+                c.draw_text(fonts.f_small, COL_MUTED, r(cr.left + 10, cr.top + 22, cr.right - 10, cr.bottom - 5), b_txt, 0, 0, false);
+                ry += ch + 7;
+            }
+            let st_txt = if st.stale_state_cached {
+                "OS check: leftover hosts/policy/recovery detected — click Unblock / Revert All below"
+            } else if st.shield_locked {
+                "OS check: Shield active — click Unblock / Revert All (or Unlock Shield) to restore"
+            } else {
+                "OS check: hosts, proxy & policy keys clean (no stale FLOCK locks)"
+            };
+            let st_col = if st.stale_state_cached || st.shield_locked { COL_AMBER } else { COL_EMERALD };
+            c.draw_text(fonts.f_small, st_col, r(body.left + 4, ry + 2, body.right - 4, body.bottom), st_txt, 0, 0, false);
+        }
+    }
+
+    // Persistent Unblock + Reload Browsers bar across ALL Shield sub-tabs
+    let act_top = rc.bottom - 62;
+    let act_bot = rc.bottom - 32;
+    let ahw = (cw - 8) / 2;
+    let unb_rc = r(x0, act_top, x0 + ahw, act_bot);
+    c.draw_glass_card(
+        unb_rc,
+        8.0,
+        if st.shield_locked || st.stale_state_cached { COL_AMBER } else { COL_INSET_TOP },
+        if st.shield_locked || st.stale_state_cached { COL_AMBER_BORDER } else { COL_INSET_TOP },
+        if st.shield_locked || st.stale_state_cached { COL_AMBER_BORDER } else { COL_BORDER },
+        false,
+    );
+    c.draw_text(
+        fonts.f_small,
+        if st.shield_locked || st.stale_state_cached { COL_WHITE } else { COL_AMBER },
+        unb_rc,
+        "Unblock / Revert All OS",
+        1,
+        1,
+        true,
+    );
+    hits.push((unb_rc, ShieldAction::ForceCleanup));
+
+    let rel_rc = r(unb_rc.right + 8, act_top, x1, act_bot);
+    c.draw_glass_card(rel_rc, 8.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+    c.draw_text(fonts.f_small, COL_SKY, rel_rc, "Reload Browsers (Clear Cache)", 1, 1, true);
+    hits.push((rel_rc, ShieldAction::ReloadBrowsers));
+
+    // Optional Shield PIN prompt overlay
+    if let Some(mode) = st.pin_mode {
+        hits.clear();
+        c.fill_rect_solid(rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, argb(105, 15, 23, 42));
+        let dlg = r(x0 + 18, sy + 54, x1 - 18, sy + 206);
+        c.draw_soft_shadow(dlg, 14.0, 12, 34);
+        c.draw_glass_card(dlg, 14.0, COL_CARD_TOP, COL_CARD_BOT, COL_BORDER_STRONG, true);
+        let head = match mode {
+            ShieldPinMode::SetPin => "SET EXTRA SHIELD PIN (4+ chars)",
+            ShieldPinMode::SetPinConfirm => "CONFIRM EXTRA SHIELD PIN",
+            ShieldPinMode::VerifyUnlock => "ENTER SHIELD PIN TO UNLOCK",
+            ShieldPinMode::VerifyClearPin => "ENTER PIN TO REMOVE GUARD",
+        };
+        c.draw_text(fonts.f_bold, COL_AMBER, r(dlg.left + 14, dlg.top + 12, dlg.right - 14, dlg.top + 36), head, 1, 1, true);
+        let box_rc = r(dlg.left + 20, dlg.top + 44, dlg.right - 20, dlg.top + 80);
+        c.draw_glass_card(box_rc, 8.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+        let masked = if st.pin_input.is_empty() {
+            "Type PIN and press Enter...".to_string()
+        } else {
+            "●".repeat(st.pin_input.len())
+        };
+        c.draw_text(fonts.f_bold, if st.pin_input.is_empty() { COL_DIM } else { COL_EMERALD }, box_rc, &masked, 1, 1, true);
+        let ok_rc = r(dlg.left + 20, dlg.top + 92, dlg.left + (dlg.right - dlg.left) / 2 - 4, dlg.top + 128);
+        c.draw_glass_card(ok_rc, 9.0, COL_EMERALD_FILL_TOP, COL_EMERALD, COL_EMERALD, false);
+        c.draw_text(fonts.f_bold, COL_WHITE, ok_rc, "Confirm", 1, 1, true);
+        hits.push((ok_rc, ShieldAction::SubmitPinPrompt));
+        let cn_rc = r(ok_rc.right + 8, dlg.top + 92, dlg.right - 20, dlg.top + 128);
+        c.draw_glass_card(cn_rc, 9.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+        c.draw_text(fonts.f_bold, COL_MUTED, cn_rc, "Cancel", 1, 1, true);
+        hits.push((cn_rc, ShieldAction::CancelPinPrompt));
+    }
+
+    // Bottom status bar inside Shield tab
+    let bar = r(x0, rc.bottom - 29, x1, rc.bottom - 8);
+    let col = if st.status_is_err { COL_ROSE } else { COL_MUTED };
+    c.draw_text(fonts.f_small, col, bar, &st.status_line, 0, 1, true);
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum HotkeyModalAction {
+    SetTaps(u8),
+    ApplyPreset(HotkeyConfig),
+    Save,
+    ResetDefault,
+    Cancel,
+}
+
+pub fn paint_hotkey_modal(
+    title: &str,
+    draft: HotkeyConfig,
+    err_msg: Option<&str>,
+    c: &Canvas,
+    fonts: &FontPack,
+    w: i32,
+    h: i32,
+    hits: &mut Vec<(RECT, HotkeyModalAction)>,
+) {
+    c.fill_rect_solid(0.0, 0.0, w as f32, h as f32, argb(115, 15, 23, 42));
+    let m = 22;
+    let cw = w - m * 2;
+    let top = (h - 336) / 2;
+    let dlg = r(m, top, m + cw, top + 336);
+    c.draw_soft_shadow(dlg, 16.0, 14, 38);
+    c.draw_glass_card(dlg, 16.0, COL_CARD_TOP, COL_CARD_BOT, COL_BORDER, true);
+
+    c.draw_text(fonts.f_title, COL_TEXT, r(dlg.left + 18, dlg.top + 14, dlg.right - 18, dlg.top + 42), title, 1, 1, true);
+    c.draw_text(fonts.f_small, COL_MUTED, r(dlg.left + 18, dlg.top + 42, dlg.right - 18, dlg.top + 62), "Press any modifier + key combo on your keyboard", 1, 1, true);
+
+    let key_box = r(dlg.left + 20, dlg.top + 70, dlg.right - 20, dlg.top + 120);
+    c.draw_glass_card(key_box, 12.0, COL_INSET_TOP, COL_INSET_TOP, COL_EMERALD, false);
+    c.draw_text(fonts.f_title, COL_EMERALD, key_box, &draft.display_label(), 1, 1, true);
+
+    // Tap count pills
+    c.draw_text(fonts.f_small, COL_MUTED, r(dlg.left + 20, dlg.top + 128, dlg.right - 20, dlg.top + 146), "Tap count:", 0, 1, true);
+    let tw = (cw - 40 - 18) / 4;
+    for (i, taps) in [1u8, 2, 3, 5].into_iter().enumerate() {
+        let bx = dlg.left + 20 + i as i32 * (tw + 6);
+        let tr = r(bx, dlg.top + 148, bx + tw, dlg.top + 178);
+        let act = draft.taps == taps;
+        c.draw_glass_card(tr, 8.0, if act { COL_EMERALD_FILL_TOP } else { COL_INSET_TOP }, if act { COL_EMERALD } else { COL_INSET_TOP }, if act { COL_EMERALD } else { COL_BORDER }, false);
+        c.draw_text(fonts.f_bold, if act { COL_WHITE } else { COL_TEXT }, tr, &format!("{taps}×"), 1, 1, true);
+        hits.push((tr, HotkeyModalAction::SetTaps(taps)));
+    }
+
+    // Quick presets
+    c.draw_text(fonts.f_small, COL_MUTED, r(dlg.left + 20, dlg.top + 186, dlg.right - 20, dlg.top + 204), "Quick presets:", 0, 1, true);
+    let presets = [
+        ("Ctrl+Space ×5", HotkeyConfig::default()),
+        ("Ctrl+Shift+Space", HotkeyConfig { mod_ctrl: true, mod_shift: true, mod_alt: false, vk: 0x20, taps: 1 }),
+        ("Ctrl+Alt+L", HotkeyConfig { mod_ctrl: true, mod_shift: false, mod_alt: true, vk: b'L' as u16, taps: 1 }),
+        ("F9 ×2", HotkeyConfig { mod_ctrl: false, mod_shift: false, mod_alt: false, vk: 0x78, taps: 2 }),
+    ];
+    let pw = (cw - 40 - 8) / 2;
+    for (i, (lbl, cfg)) in presets.into_iter().enumerate() {
+        let px = dlg.left + 20 + (i as i32 % 2) * (pw + 8);
+        let py = dlg.top + 206 + (i as i32 / 2) * 32;
+        let pr = r(px, py, px + pw, py + 28);
+        c.draw_glass_card(pr, 7.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+        c.draw_text(fonts.f_small, COL_TEXT, pr, lbl, 1, 1, true);
+        hits.push((pr, HotkeyModalAction::ApplyPreset(cfg)));
+    }
+
+    let status_txt = err_msg.unwrap_or("Saved HMAC-authenticated · Same password unlocks both");
+    let status_col = if err_msg.is_some() { COL_ROSE } else { COL_DIM };
+    c.draw_text(fonts.f_small, status_col, r(dlg.left + 16, dlg.top + 269, dlg.right - 16, dlg.top + 288), status_txt, 1, 1, true);
+
+    let bw = (cw - 40 - 12) / 3;
+    let b_save = r(dlg.left + 20, dlg.top + 292, dlg.left + 20 + bw, dlg.top + 324);
+    let b_rst = r(b_save.right + 6, dlg.top + 292, b_save.right + 6 + bw, dlg.top + 324);
+    let b_cnl = r(b_rst.right + 6, dlg.top + 292, dlg.right - 20, dlg.top + 324);
+    c.draw_glass_card(b_save, 9.0, COL_EMERALD_FILL_TOP, COL_EMERALD, COL_EMERALD, false);
+    c.draw_text(fonts.f_bold, COL_WHITE, b_save, "Save Key", 1, 1, true);
+    hits.push((b_save, HotkeyModalAction::Save));
+    c.draw_glass_card(b_rst, 9.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+    c.draw_text(fonts.f_bold, COL_MUTED, b_rst, "Reset", 1, 1, true);
+    hits.push((b_rst, HotkeyModalAction::ResetDefault));
+    c.draw_glass_card(b_cnl, 9.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+    c.draw_text(fonts.f_bold, COL_ROSE, b_cnl, "Cancel", 1, 1, true);
+    hits.push((b_cnl, HotkeyModalAction::Cancel));
+}
+
+#[allow(dead_code)]
+fn _keep_format_eta_used() -> String {
+    format_eta_compact(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shield_pin_confirm_whitespace_and_cooldown_invariants() {
+        let mut st = ShieldState::new(false);
+        st.pin_mode = Some(ShieldPinMode::SetPin);
+
+        // Short PIN rejected
+        st.pin_input = "12".into();
+        submit_shield_pin(&mut st);
+        assert!(st.pin_mode == Some(ShieldPinMode::SetPin));
+        assert!(st.status_is_err);
+
+        // Leading/trailing space rejected instead of silently trimmed
+        st.pin_input = " 1234 ".into();
+        submit_shield_pin(&mut st);
+        assert!(st.pin_mode == Some(ShieldPinMode::SetPin));
+        assert!(st.status_is_err);
+
+        // Valid entry transitions to confirm step; mismatch resets cleanly & wipes pending
+        st.pin_input = "9876".into();
+        submit_shield_pin(&mut st);
+        assert!(st.pin_mode == Some(ShieldPinMode::SetPinConfirm));
+        assert!(st.pin_input.is_empty());
+
+        st.pin_input = "9875".into();
+        submit_shield_pin(&mut st);
+        assert!(st.pin_mode == Some(ShieldPinMode::SetPin));
+        assert!(st.pin_pending_new.is_empty());
+        assert!(st.status_is_err);
+
+        // Backoff triggers after 3 consecutive fails
+        assert!(check_pin_lockout(&st).is_none());
+        let _ = record_pin_fail(&mut st);
+        let _ = record_pin_fail(&mut st);
+        let msg3 = record_pin_fail(&mut st);
+        assert!(msg3.contains("wait 5s"));
+        assert!(check_pin_lockout(&st).is_some());
+
+        // Async queue retains transition request while bg_busy is true
+        st.is_admin = true;
+        st.bg_busy = true;
+        assert!(st.start_bg_lock().is_ok());
+        assert_eq!(st.pending_shield_op, Some(true));
+        assert!(st.start_bg_unlock().is_ok());
+        assert_eq!(st.pending_shield_op, Some(false));
+    }
+}

@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-06T22:16:00+05:30",
+  "title": "Design System: FLOCK (Flock Notes)",
+  "extensions": {
+    "colorMeta": {
+      "primary-emerald": {
+        "role": "primary",
+        "displayName": "Signal Emerald",
+        "canonical": "oklch(59% 0.145 162)",
+        "tonalRamp": ["#064E3B", "#065F46", "#047857", "#059669", "#10B981", "#34D399", "#A7F3D0", "#ECFDF5"]
+      },
+      "sealed-cobalt": {
+        "role": "secondary",
+        "displayName": "Sealed Cobalt",
+        "canonical": "oklch(58% 0.14 238)",
+        "tonalRamp": ["#0C4A6E", "#075985", "#0369A1", "#0284C7", "#0EA5E9", "#38BDF8", "#BAE6FD", "#EFF6FF"]
+      },
+      "mineral-bg": {
+        "role": "neutral",
+        "displayName": "Mineral Canvas",
+        "canonical": "oklch(97% 0.008 235)",
+        "tonalRamp": ["#0F172A", "#1E293B", "#334155", "#475569", "#94A3B8", "#CBD5E1", "#EBF0F6", "#F4F7FA"]
+      },
+      "warning-amber": {
+        "role": "semantic",
+        "displayName": "Precision Amber",
+        "canonical": "oklch(55% 0.15 58)",
+        "tonalRamp": ["#78350F", "#92400E", "#B45309", "#D97706", "#F59E0B", "#FBBF24", "#FDE68A", "#FEF3C7"]
+      },
+      "danger-rose": {
+        "role": "semantic",
+        "displayName": "Crimson Rose",
+        "canonical": "oklch(51% 0.21 15)",
+        "tonalRamp": ["#881337", "#9F1239", "#BE123C", "#E11D48", "#F43F5E", "#FB7185", "#FECDD3", "#FFF1F2"]
+      }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display", "purpose": "Lock and Setup screen wordmark." },
+      "title": { "displayName": "Title", "purpose": "Top header brand, Explorer folder heading, PIN mask dots." },
+      "body": { "displayName": "Body", "purpose": "Card headings, action labels, status strips, body copy." },
+      "label": { "displayName": "Label", "purpose": "Semantic pill badges, file metrics, metadata subtitles." },
+      "mono": { "displayName": "Monospace", "purpose": "Encrypted note editor, hex dump, SHA-256 display." }
+    },
+    "shadows": [
+      { "name": "flat-plane", "value": "none", "purpose": "Standard cards and rows rely on surface step and 1px hairline border (#D7E1EC)." },
+      { "name": "hud-floating", "value": "0 4px 12px rgba(15, 23, 42, 0.14)", "purpose": "Layered floating HUD pills and standalone Lock screen card only." }
+    ],
+    "motion": [
+      { "name": "hud-morph", "value": "180ms cubic-bezier(0.22, 1, 0.36, 1)", "purpose": "HUD expand/contract morphing and progress ring transitions." },
+      { "name": "ambient-pulse", "value": "2400ms sine", "purpose": "Subtle emblem and locked padlock glow modulation." }
+    ],
+    "breakpoints": [
+      { "name": "main-default", "value": "480x696" },
+      { "name": "overlay-compact", "value": "<440px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Action Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Primary Signal Emerald CTA for protecting directories, locking, and unlocking workspace.",
+      "html": "<button class=\"ds-btn-primary\">+ Protect Dir</button>",
+      "css": ".ds-btn-primary { background: linear-gradient(180deg, #059669, #047857); color: #fff; border: 1px solid #047857; border-radius: 12px; height: 42px; padding: 0 16px; font-weight: 700; transition: filter 0.15s; } .ds-btn-primary:hover { filter: brightness(1.06); }"
+    },
+    {
+      "name": "Sealed Cobalt Button",
+      "kind": "button",
+      "refersTo": "button-sealed",
+      "description": "High-contrast Cobalt unlock CTA used consistently on locked folders and HUD prompt.",
+      "html": "<button class=\"ds-btn-sealed\">Unlock All</button>",
+      "css": ".ds-btn-sealed { background: linear-gradient(180deg, #0284C7, #0369A1); color: #fff; border: 1px solid #0369A1; border-radius: 12px; height: 42px; padding: 0 16px; font-weight: 700; }"
+    },
+    {
+      "name": "Directory List Card",
+      "kind": "card",
+      "refersTo": "card-item",
+      "description": "Flat pure-white directory row placed directly on mineral canvas without outer wrapper nesting.",
+      "html": "<div class=\"ds-card-item\">Downloads</div>",
+      "css": ".ds-card-item { background: #ffffff; color: #0f172a; border: 1px solid #d7e1ec; border-radius: 14px; padding: 12px 14px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Clinical Vault Instrument",
+    "overview": "FLOCK brings the quiet discipline of a precision laboratory security instrument to native Windows desktop workflows, using crisp mineral white planes, subtle atmospheric contrast, and unambiguous semantic color.",
+    "keyCharacteristics": [
+      "Pure white flat structural cards without triple-nested outer wrappers.",
+      "Two-stop saturated gradients on Emerald/Cobalt CTAs guaranteeing >=4.6:1 contrast.",
+      "Zero ellipsis truncation across headers, batch toolbars, Settings, and About views.",
+      "Unified padlock and semantic color grammar across Main UI, HUD, and Explorer Overlay."
+    ],
+    "rules": [
+      { "name": "The Full-Fill Contrast Rule", "body": "Never transition a saturated button fill down into pale inset gray; use its deep stop (#047857 or #0369A1).", "section": "colors" },
+      { "name": "The Zero-Dim-Text Rule", "body": "Readable labels, placeholders, and hints use #475569 or darker (>=5.5:1 contrast).", "section": "colors" },
+      { "name": "The Zero-Ellipsis Rule", "body": "Controls and subtitles fit default 480x696 dimensions with zero ... truncation.", "section": "typography" },
+      { "name": "The Flat-List Rule", "body": "Item rows sit directly on the mineral canvas without an enclosing glass wrapper card.", "section": "elevation" }
+    ],
+    "dos": [
+      "Enforce Full-Fill Contrast on all white-label CTAs.",
+      "Lay Directory and File rows directly on the mineral canvas.",
+      "Validate zero clipping across 480x696 default dimensions.",
+      "Keep locked/tray/decoy screens consistently branded as Flock Notes.",
+      "Harmonize padlock states across Main App, HUD, and Explorer Overlay."
+    ],
+    "donts": [
+      "Use ghost-cards or triple-nested containers.",
+      "Fade saturated button tops into pale inset gray or render readable hints in #94A3B8.",
+      "Draw CAD background grid lines or noisy AV/hacker chrome.",
+      "Ship clipped toolbar buttons or subtitles like Lock All Ite... or Hard Enc: O...",
+      "Use >1px left/right side stripes as decorative accents."
+    ]
+  }
+}

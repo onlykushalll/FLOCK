@@ -1,0 +1,12 @@
+{
+    "files":  {
+                  "README.txt":  "9460f5b68b24f2ddaf514ec0d41ac2f760ef3c60876f85e41e187eb37ebb6e8d",
+                  "SECURITY-NOTES.txt":  "6c86b6f97a7142d4a9d332898a4a7908360849f931bd2ebf6ff5cf0c42549c4c",
+                  "assets\\lock.ico":  "95a0b70241f04cf56a4a84710c959cb083ff36dddf2e6cdb547dacc9dffed331",
+                  "uninstall.ps1":  "44716bfd13820fdf759dddc8963a1af1e0551c33cea2688524b014ad38ec7044",
+                  "bin\\flock.ps1":  "6f5471db7b8ea0e5d2b684a65a6ad46ad2526d584778b3bf909fd4068f4c9526",
+                  "assets\\lock-256.png":  "ad521635ac882be5c3c1f5669ecf8943760c61dae45fc4d1439e52eefa16a2b2"
+              },
+    "generatedAt":  "2026-11-22T08:13:58.0260884Z",
+    "version":  1
+}
