@@ -37,7 +37,7 @@ use crate::legacy::{
     set_strict_deny_for_sealed_folders, shield_hotkey_config, shield_sync_config_enabled,
     stream_file_work_units, strip_ntfs_deny, sync_fguard_from_session,
     sync_guard_index_from_session, system_perf_profile, take_last_restore_collision_note,
-    unlock_all_guarded_combined_with_prog, unlock_guard_paths_for_overlay,
+    recover_interrupted_v5_locks, unlock_all_guarded_combined_with_prog, unlock_guard_paths_for_overlay,
     unseal_all_locked_files_with_prog, unseal_all_locked_folders_with_prog,
     unseal_file_from_session_with_prog, unseal_folder_with_prog, GuardEntry, HotkeyConfig,
     ProgressTracker,
@@ -822,6 +822,9 @@ pub fn run_gui_ex(
             }
             return 1;
         }
+
+        // Synchronous and first: nothing can be locking yet. A no-op unless a lock was interrupted.
+        recover_interrupted_v5_locks();
 
         // Offload synchronous NTFS/OneDrive folder sweep and Get-StartApps cache warm-up so message pump starts in <20ms.
         std::thread::spawn(|| {

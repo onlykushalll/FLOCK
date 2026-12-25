@@ -162,11 +162,25 @@ fn hidden_cmd(program: &str) -> Command {
     c
 }
 
+/// `canonicalize` is refused on a strict-locked folder, so resolve its parent and re-attach the
+/// name. Without this, 8.3 or relative input to a locked folder reads as "not registered".
+fn canonical_folder(folder: &Path) -> PathBuf {
+    fs::canonicalize(folder).unwrap_or_else(|_| match (folder.parent(), folder.file_name()) {
+        (Some(par), Some(name)) => {
+            let par = if par.as_os_str().is_empty() { Path::new(".") } else { par };
+            fs::canonicalize(par)
+                .unwrap_or_else(|_| par.to_path_buf())
+                .join(name)
+        }
+        _ => folder.to_path_buf(),
+    })
+}
+
 pub fn normalize_folder_path(folder: &Path) -> Result<String, String> {
     if !folder.exists() || !folder.is_dir() {
         return Err(format!("not an existing folder: {}", folder.display()));
     }
-    let abs = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let abs = canonical_folder(folder);
     let clean = abs.to_string_lossy().trim_start_matches(r"\\?\").to_string();
     assert_safe_folder(&clean)?;
     Ok(clean)
@@ -416,6 +430,13 @@ fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Write and `sync_all`, so the rename that follows cannot publish an empty file after a crash.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
 fn write_guard_idx_from_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result<(), String> {
     let dir = appdata_flock_dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -482,7 +503,7 @@ pub fn save_guard_dpapi_entries(entries: &[(bool, String)]) -> Result<(), String
         let dp = guard_dpapi_path();
         let rnd = crate::mem::csprng_u32().unwrap_or(0);
         let dtmp = dp.with_file_name(format!("guard.dpapi.{}.{rnd:08x}.tmp", std::process::id()));
-        fs::write(&dtmp, enc).map_err(|e| format!("write guard.dpapi: {e}"))?;
+        write_synced(&dtmp, &enc).map_err(|e| format!("write guard.dpapi: {e}"))?;
         if let Err(e) = fs::rename(&dtmp, &dp) {
             let _ = fs::remove_file(&dtmp);
             return Err(format!("swap guard.dpapi: {e}"));
@@ -557,7 +578,7 @@ pub fn save_fguard_dpapi_entries(entries: &[(bool, u64, String)]) -> Result<(), 
         .ok_or_else(|| "dpapi_protect failed for fguard.dpapi".to_string())?;
     let rnd = crate::mem::csprng_u32().unwrap_or(0);
     let dtmp = dp.with_file_name(format!("fguard.dpapi.{}.{rnd:08x}.tmp", std::process::id()));
-    fs::write(&dtmp, enc).map_err(|e| format!("write fguard.dpapi: {e}"))?;
+    write_synced(&dtmp, &enc).map_err(|e| format!("write fguard.dpapi: {e}"))?;
     if let Err(e) = fs::rename(&dtmp, &dp) {
         let _ = fs::remove_file(&dtmp);
         return Err(format!("swap fguard.dpapi: {e}"));
@@ -636,11 +657,19 @@ fn write_hmac_bool_cfg(
 }
 
 /// Persisted Explorer View Overlay toggle (`guard.cfg`, HMAC-authenticated).
-/// Missing or legacy 0-byte `guard.cfg` defaults to `true` (Explorer Overlay ON);
+/// Missing or legacy 0-byte `guard.cfg` defaults to `false` (Strict NTFS No-Access mode);
 /// tampered/corrupted bytes fail closed (`false` = Strict NTFS No-Access mode).
 pub fn overlay_config_enabled() -> bool {
-    read_hmac_bool_cfg(&overlay_cfg_path(), b"FCFG", true)
+    #[cfg(test)]
+    if TEST_OVERLAY_MODE.with(|m| m.get()) {
+        return true;
+    }
+    read_hmac_bool_cfg(&overlay_cfg_path(), b"FCFG", false)
 }
+
+// Per-thread, so tests that need Overlay mode cannot flip it for tests running in strict mode.
+#[cfg(test)]
+thread_local!(static TEST_OVERLAY_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 pub fn set_overlay_config_enabled(enabled: bool) -> Result<(), String> {
     write_hmac_bool_cfg(&overlay_cfg_path(), b"FCFG", "guard.cfg", enabled)
@@ -4749,15 +4778,103 @@ fn merge_dir_back(
     Ok(())
 }
 
-/// O(1) Atomic Tree Vault (`FLKV5`) for massive multi-thousand-file folders (>450 files):
-/// moves top-level directory entries atomically into a hidden, non-indexed, ACL-denied quarantine tree
-/// in milliseconds without hammering 30k+ individual file opens against Windows Defender.
+
+/// DPAPI breadcrumb naming the source folder while a V5 lock is in flight.
+const V5_ORIGIN_FILE: &str = "origin.bin";
+
+fn write_v5_origin(q_dir: &Path, folder: &Path) -> Result<(), String> {
+    let enc = dpapi_protect(folder.to_string_lossy().as_bytes())
+        .ok_or_else(|| "dpapi_protect failed for v5 origin".to_string())?;
+    write_synced(&q_dir.join(V5_ORIGIN_FILE), &enc).map_err(|e| format!("write v5 origin: {e}"))
+}
+
+fn remove_v5_origin(q_dir: &Path) {
+    let _ = fs::remove_file(q_dir.join(V5_ORIGIN_FILE));
+}
+
+fn read_v5_origin(q_dir: &Path) -> Option<String> {
+    let enc = fs::read(q_dir.join(V5_ORIGIN_FILE)).ok()?;
+    let plain = dpapi_unprotect(&enc)?;
+    Some(String::from_utf8_lossy(&plain).into_owned())
+}
+
+/// Undo a V5 lock that died between moving files and committing `<slug>.dat`.
+/// Never overwrites: if a name reappeared in the folder, both copies are kept.
+fn recover_v5_quarantine(folder_p: &Path, q_dir: &Path, blob_path: &Path) -> Result<bool, String> {
+    let tree_dir = q_dir.join("tree");
+    if blob_path.exists()
+        || is_reparse_point(q_dir)
+        || is_reparse_point(&tree_dir)
+        || !tree_dir.is_dir()
+        || q_dir.join("caches.hc").exists()
+    {
+        return Ok(false);
+    }
+    if is_reparse_point(folder_p) {
+        return Err(format!("refusing to recover into reparse point {}", folder_p.display()));
+    }
+    strip_ntfs_deny_always(q_dir);
+    strip_ntfs_deny(folder_p);
+    fs::create_dir_all(folder_p).map_err(|e| format!("create {}: {e}", folder_p.display()))?;
+    let collisions = RestoreCollisionLog::default();
+    for ent_res in fs::read_dir(&tree_dir).map_err(|e| format!("read v5 vault tree: {e}"))? {
+        let ent = ent_res.map_err(|e| format!("read v5 vault tree entry: {e}"))?;
+        let sp = ent.path();
+        let dp = folder_p.join(ent.file_name());
+        let meta = fs::symlink_metadata(&sp).map_err(|e| format!("stat {}: {e}", sp.display()))?;
+        if meta.is_dir() {
+            merge_dir_back(&sp, &dp, &collisions)?;
+        } else {
+            move_file_non_colliding(&sp, &dp, Some(&collisions))?;
+        }
+    }
+    record_restore_collisions(&collisions);
+    remove_v5_origin(q_dir);
+    remove_empty_dirs_bottom_up(q_dir)?;
+    notify_explorer_dir(folder_p);
+    Ok(true)
+}
+
+/// Startup sweep for interrupted V5 locks. Call only while holding the single-instance mutex.
+/// A sealed (`S|`) entry is touched only when the breadcrumb proves its lock never committed.
+pub fn recover_interrupted_v5_locks() -> usize {
+    let mut folders: Vec<String> = list_guard_dpapi_entries()
+        .into_iter()
+        .filter(|(sealed, _)| !*sealed)
+        .map(|(_, p)| p)
+        .collect();
+    // A first-ever lock is not in guard.dpapi yet; only the breadcrumb names its folder.
+    if let Ok(rd) = fs::read_dir(sealed_dir()) {
+        for ent in rd.flatten() {
+            let q = ent.path();
+            if let Some(p) = read_v5_origin(&q) {
+                if quarantine_dir_for_slug(&folder_slug(&p)) == q {
+                    folders.push(p);
+                }
+            }
+        }
+    }
+    let mut recovered = 0;
+    for p in folders {
+        let slug = folder_slug(&p);
+        let blob = sealed_dir().join(format!("{slug}.dat"));
+        // On error the files stay in quarantine and the next lock attempt reports it.
+        if let Ok(true) = recover_v5_quarantine(Path::new(&p), &quarantine_dir_for_slug(&slug), &blob) {
+            recovered += 1;
+        }
+    }
+    recovered
+}
+
 fn rollback_v5_move(moved: Vec<(PathBuf, PathBuf)>, q_dir: &Path) -> Option<String> {
     let mut failed: Vec<String> = Vec::new();
     for (d_back, orig) in moved.into_iter().rev() {
         if let Err(e) = fs::rename(&d_back, &orig) {
             failed.push(format!("{} -> {} ({e})", d_back.display(), orig.display()));
         }
+    }
+    if failed.is_empty() {
+        remove_v5_origin(q_dir);
     }
     let _ = remove_empty_dirs_bottom_up(q_dir);
     if failed.is_empty() {
@@ -4767,6 +4884,8 @@ fn rollback_v5_move(moved: Vec<(PathBuf, PathBuf)>, q_dir: &Path) -> Option<Stri
     }
 }
 
+/// O(1) Tree Vault (`FLKV5`) for very large folders: renames top-level entries into a hidden,
+/// non-indexed quarantine tree without opening each file.
 fn seal_v5_instant(
     folder_p: &Path,
     scan: &TreeScan,
@@ -4810,6 +4929,12 @@ fn seal_v5_instant(
         &tree_dir,
         FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
     );
+
+    // Durable before the first rename, so a crash mid-move can be undone at next start.
+    if let Err(e) = write_v5_origin(q_dir, folder_p) {
+        let _ = remove_empty_dirs_bottom_up(q_dir);
+        return Err(e);
+    }
 
     let total_budget = v5_tree_work_units(scan.files.len(), scan.cache_dirs.len());
     let move_budget = (total_budget.saturating_mul(85)) / 100;
@@ -4873,6 +4998,7 @@ fn seal_v5_instant(
             w.write_all(&masked_len.to_le_bytes()).map_err(|e| e.to_string())?;
             w.write_all(&m_ct).map_err(|e| e.to_string())?;
             w.flush().map_err(|e| e.to_string())?;
+            w.get_ref().sync_all().map_err(|e| format!("sync v5 blob: {e}"))?;
         }
         fs::rename(&tmp_blob, blob_path).map_err(|e| format!("swap v5 blob: {e}"))?;
         tmp_guard.disarm();
@@ -4885,6 +5011,8 @@ fn seal_v5_instant(
         }
         return Err(msg);
     }
+
+    remove_v5_origin(q_dir);
 
     let blob_step = (total_budget.saturating_mul(8)) / 100;
     if blob_step > 0 {
@@ -6706,6 +6834,7 @@ fn try_open_v5_from_reader<R: Read>(
             }
         }
     }
+    remove_v5_origin(q_dir);
     remove_empty_dirs_bottom_up(q_dir)?;
     sink.add_work(budget.saturating_sub(work_rep));
     sink.add_files(file_count as u64);
@@ -7183,7 +7312,7 @@ fn unseal_folder_with_tracker(
         return Err("operation unavailable in current container view".into());
     }
     reconcile_v3_lock_state(session);
-    let abs = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let abs = canonical_folder(folder);
     let clean_path = abs.to_string_lossy().trim_start_matches(r"\\?\").to_string();
 
     let idx = session
@@ -7557,7 +7686,7 @@ pub fn release_sealed_folder(session: &mut OpenVaultSession, folder: &Path) -> R
     if !session.has_audit_priv {
         return Err("operation unavailable in current container view".into());
     }
-    let abs = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let abs = canonical_folder(folder);
     let clean_path = abs.to_string_lossy().trim_start_matches(r"\\?\").to_string();
     let idx = session
         .sealed_folders
@@ -9585,6 +9714,7 @@ mod file_vault_tests {
 
     #[test]
     fn standalone_file_v3_aes_gcm_roundtrip_and_decoy_rejection() {
+        TEST_OVERLAY_MODE.with(|m| m.set(true)); // writes into a locked folder
         let _guard = tests::TEST_APPDATA_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let _ = fs::remove_dir_all(appdata_flock_dir());
         let root = std::env::temp_dir().join(format!("flock-file-unit-{}", unix_now()));
@@ -10988,6 +11118,7 @@ pub(crate) mod tests {
 
     #[test]
     fn restore_collisions_preserve_both_files_across_v2_v5_v6_and_standalone() {
+        TEST_OVERLAY_MODE.with(|m| m.set(true)); // writes into a locked folder
         let _guard = TEST_APPDATA_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("flock-collisions-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -11265,6 +11396,39 @@ pub(crate) mod tests {
         fs::write(&ini, custom).unwrap();
         install_padlock_icon(&base);
         assert_eq!(fs::read(&ini).unwrap(), custom);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn interrupted_v5_move_is_recovered_without_overwriting() {
+        let base = std::env::temp_dir().join(format!("flock_v5_recover_{}_{}", std::process::id(), unix_now()));
+        let _ = fs::remove_dir_all(&base);
+        let folder = base.join("target");
+        let q_dir = base.join("x.q");
+        let blob = base.join("x.dat");
+        fs::create_dir_all(q_dir.join("tree").join("sub")).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(q_dir.join("tree").join("a.txt"), b"old").unwrap();
+        fs::write(q_dir.join("tree").join("sub").join("b.txt"), b"nested").unwrap();
+        fs::write(folder.join("a.txt"), b"new").unwrap();
+        write_v5_origin(&q_dir, &folder).unwrap();
+        assert_eq!(read_v5_origin(&q_dir).unwrap(), folder.to_string_lossy());
+
+        // A committed blob means the lock succeeded: nothing may move.
+        fs::write(&blob, b"committed").unwrap();
+        assert!(!recover_v5_quarantine(&folder, &q_dir, &blob).unwrap());
+        assert!(q_dir.join("tree").join("a.txt").exists());
+
+        fs::remove_file(&blob).unwrap();
+        assert!(recover_v5_quarantine(&folder, &q_dir, &blob).unwrap());
+        assert_eq!(fs::read(folder.join("a.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(folder.join("sub").join("b.txt")).unwrap(), b"nested");
+        let kept_old = fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .any(|e| fs::read(e.path()).map(|c| c == b"old").unwrap_or(false));
+        assert!(kept_old, "colliding quarantine copy must survive under a new name");
+        assert!(!q_dir.exists());
         let _ = fs::remove_dir_all(&base);
     }
 
