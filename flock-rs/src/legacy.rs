@@ -250,6 +250,13 @@ fn prepare_clean_quarantine_dir(q_dir: &Path, blob_path: &Path) -> Result<(), St
     // Strip any leftover non-recursive DENY ACE BEFORE checking `read_dir`, so an empty
     // ACL-denied quarantine folder from an interrupted lock does not falsely report AccessDenied.
     strip_ntfs_deny_always(q_dir);
+    // A lock that died before its first move leaves an empty tree and maybe a torn breadcrumb.
+    // `remove_dir` only succeeds on an empty directory, so user data is never touched.
+    let tree_dir = q_dir.join("tree");
+    let _ = fs::remove_dir(&tree_dir);
+    if !path_entry_exists_no_follow(&tree_dir) {
+        remove_v5_origin(q_dir);
+    }
     let has_entries = fs::read_dir(q_dir)
         .map(|mut rd| rd.next().is_some())
         .unwrap_or(true);
@@ -11396,6 +11403,29 @@ pub(crate) mod tests {
         fs::write(&ini, custom).unwrap();
         install_padlock_icon(&base);
         assert_eq!(fs::read(&ini).unwrap(), custom);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn debris_from_a_lock_that_never_moved_does_not_block_relocking() {
+        let base = std::env::temp_dir().join(format!("flock_v5_debris_{}_{}", std::process::id(), unix_now()));
+        let _ = fs::remove_dir_all(&base);
+        let q_dir = base.join("x.q");
+        let blob = base.join("x.dat");
+
+        fs::create_dir_all(q_dir.join("tree")).unwrap();
+        fs::write(q_dir.join(V5_ORIGIN_FILE), b"torn").unwrap();
+        prepare_clean_quarantine_dir(&q_dir, &blob).unwrap();
+        assert!(!q_dir.exists());
+
+        // With a file in the tree, both it and the breadcrumb must survive.
+        fs::create_dir_all(q_dir.join("tree")).unwrap();
+        fs::write(q_dir.join("tree").join("keep.txt"), b"user").unwrap();
+        fs::write(q_dir.join(V5_ORIGIN_FILE), b"crumb").unwrap();
+        assert!(prepare_clean_quarantine_dir(&q_dir, &blob).is_err());
+        strip_ntfs_deny_always(&q_dir);
+        assert_eq!(fs::read(q_dir.join("tree").join("keep.txt")).unwrap(), b"user");
+        assert!(q_dir.join(V5_ORIGIN_FILE).exists());
         let _ = fs::remove_dir_all(&base);
     }
 
