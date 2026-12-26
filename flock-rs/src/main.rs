@@ -129,7 +129,7 @@ fn run_cli(
 ) -> i32 {
     match args[0].as_str() {
         "version" | "--version" | "-v" => {
-            println!("FLOCK 5.0.18 (native, rust, win32, Visible Version + Remove Unlocked + GDI DPI + PWA Fix)");
+            println!("FLOCK 5.0.19 (native, rust, win32, V5 Crash Recovery + Sync + Strict Default + Canonicalize)");
             0
         }
         "--set-capture-block" | "capture-block" => {
@@ -722,7 +722,7 @@ fn run_folder_cli(args: &[String]) -> i32 {
 }
 
 fn run_selftest(mitigations: defense::MitigationReport, baseline_sha: Option<[u8; 32]>) -> i32 {
-    println!("FLOCK 5.0.18 self-test suite");
+    println!("FLOCK 5.0.19 self-test suite");
     let mut pass = 0u32;
     let mut fail = 0u32;
 
@@ -866,7 +866,7 @@ fn arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 
 fn print_help() {
     println!(
-        "FLOCK 5.0.18 (native, rust, win32, L0-L9 + Side HUD)
+        "FLOCK 5.0.19 (native, rust, win32, L0-L9 + Side HUD)
   flock [--guard]                          open GUI or start background tray guard
   flock vault init --main <pw> --decoy <pw> [--slot-mb 4] [--argon-mib 64] [--vault <path>]
   flock vault list -p <pw> [--vault <path>]
