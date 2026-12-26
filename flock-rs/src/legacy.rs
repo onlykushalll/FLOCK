@@ -1565,9 +1565,45 @@ fn resolve_non_colliding_restore_path(dst: &Path) -> Result<(PathBuf, bool), Str
 struct RestoreCollisionLog {
     count: AtomicUsize,
     sample: Mutex<Option<String>>,
+    created: Mutex<Vec<PathBuf>>,
 }
 
 impl RestoreCollisionLog {
+    fn note_created(&self, path: &Path) {
+        if let Ok(mut g) = self.created.lock() {
+            g.push(path.to_path_buf());
+        }
+    }
+
+    /// Must succeed before the sealed copy is deleted: `flush()` only reaches the OS cache.
+    /// One pass at the end, because syncing inside each writer made restores far slower.
+    fn sync_created(&self) -> Result<(), String> {
+        let files = std::mem::take(
+            &mut *self.created.lock().map_err(|_| "restore log poisoned".to_string())?,
+        );
+        let per_thread = files.len().div_ceil(4).max(1);
+        std::thread::scope(|s| {
+            let workers: Vec<_> = files
+                .chunks(per_thread)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        for p in chunk {
+                            OpenOptions::new()
+                                .write(true)
+                                .open(p)
+                                .and_then(|f| f.sync_all())
+                                .map_err(|e| format!("sync restored {}: {e}", p.display()))?;
+                        }
+                        Ok::<(), String>(())
+                    })
+                })
+                .collect();
+            workers.into_iter().try_for_each(|w| {
+                w.join().map_err(|_| "restore sync thread panicked".to_string())?
+            })
+        })
+    }
+
     fn record(&self, final_path: &Path) {
         self.count.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut g) = self.sample.lock() {
@@ -1675,8 +1711,9 @@ fn create_new_file_no_overwrite(
         let _ = io_buf_bytes;
         match opts.open(&cand) {
             Ok(f) => {
-                if attempt > 0 {
-                    if let Some(log) = collisions {
+                if let Some(log) = collisions {
+                    log.note_created(&cand);
+                    if attempt > 0 {
                         log.record(&cand);
                     }
                 }
@@ -1717,8 +1754,8 @@ fn copy_file_no_overwrite(src: &Path, dst: &Path) -> Result<(), String> {
     std::io::copy(&mut in_f, &mut out_f)
         .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
     out_f
-        .flush()
-        .map_err(|e| format!("flush {}: {e}", dst.display()))?;
+        .sync_all()
+        .map_err(|e| format!("sync {}: {e}", dst.display()))?;
     drop(out_f);
     drop(in_f);
     if let Ok(meta) = fs::symlink_metadata(src) {
@@ -5784,6 +5821,7 @@ fn try_open_v6_from_reader<R: Read>(
     }
 
     dec_prog.finish(sink);
+    collisions.sync_created()?;
     for s in 0..small_shards {
         let _ = fs::remove_file(sh_dir.join(format!("{s}.s")));
     }
@@ -6697,6 +6735,7 @@ fn try_open_v4_from_reader<R: Read>(
                             cipher_ref.open_in_place(&nonce_i, &aad, &mut hbuf[..hl], &ent.tag)?;
                             f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
                             f.write_all(&hbuf[..hl]).map_err(|e| e.to_string())?;
+                            f.sync_all().map_err(|e| format!("sync {}: {e}", fp.display()))?;
                             Ok(())
                         })();
                         if let Err(e) = res {
@@ -7267,6 +7306,7 @@ fn unseal_folder_entry_work(
         }
 
         record_restore_collisions(&collisions);
+        collisions.sync_created()?;
         let _ = fs::remove_file(blob_path);
         notify_explorer_dir(folder_p);
         return Ok((out_files, out_bytes, true));
@@ -8481,6 +8521,7 @@ fn unseal_file_with_priv_sink(
             }
             volatile_zero(&mut pkt_buf);
             w.flush().map_err(|e| e.to_string())?;
+            w.get_ref().sync_all().map_err(|e| format!("sync restored file: {e}"))?;
             return Ok(rep_units);
         }
 
@@ -8547,6 +8588,7 @@ fn unseal_file_with_priv_sink(
             },
         )?;
         w.flush().map_err(|e| e.to_string())?;
+        w.get_ref().sync_all().map_err(|e| format!("sync restored file: {e}"))?;
         Ok(rep_units)
     })()?;
     volatile_zero(&mut eph_key);
@@ -11403,6 +11445,28 @@ pub(crate) mod tests {
         fs::write(&ini, custom).unwrap();
         install_padlock_icon(&base);
         assert_eq!(fs::read(&ini).unwrap(), custom);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restored_files_are_synced_and_a_missing_one_keeps_the_sealed_copy() {
+        let base = std::env::temp_dir().join(format!("flock_sync_{}_{}", std::process::id(), unix_now()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let log = RestoreCollisionLog::default();
+
+        let (mut f, _) =
+            create_new_file_no_overwrite(&base.join("a.bin"), true, None, Some(&log)).unwrap();
+        f.write_all(b"x").unwrap();
+        drop(f);
+        log.sync_created().unwrap();
+
+        let (f, gone) =
+            create_new_file_no_overwrite(&base.join("b.bin"), true, None, Some(&log)).unwrap();
+        drop(f);
+        fs::remove_file(gone).unwrap();
+        // An error here is what stops the caller before it deletes the blob.
+        assert!(log.sync_created().is_err());
         let _ = fs::remove_dir_all(&base);
     }
 
