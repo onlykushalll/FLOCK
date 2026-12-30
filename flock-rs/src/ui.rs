@@ -289,6 +289,11 @@ enum Action {
     UnlockAllFiles,
     LockAllItems,
     UnlockAllItems,
+    LockEverything,
+    RequestUnlockAllDirs,
+    RequestUnlockAllFiles,
+    FixShieldRepair,
+    ForceCleanupShield,
     ToggleAbout,
     AboutScroll(i32),
     ScrollList(i32),
@@ -417,6 +422,8 @@ struct AppState {
     prev_input_dw: u32,
     anim_tick: u32,
     folder_mode_cache: std::collections::HashMap<u64, &'static str>,
+    confirm_unlock_dirs: bool,
+    confirm_unlock_files: bool,
     list_scroll: usize,
     viewer_scroll: usize,
     show_about: bool,
@@ -532,6 +539,8 @@ impl AppState {
             prev_input_dw: 0,
             anim_tick: 0,
             folder_mode_cache: std::collections::HashMap::new(),
+            confirm_unlock_dirs: false,
+            confirm_unlock_files: false,
             list_scroll: 0,
             viewer_scroll: 0,
             show_about: false,
@@ -648,6 +657,8 @@ impl AppState {
         self.unlock_grace_ms = 0;
         self.ever_seen_open_tab = false;
         self.list_scroll = 0;
+        self.confirm_unlock_dirs = false;
+        self.confirm_unlock_files = false;
         self.hover_idx = None;
         self.status_msg = msg.to_string();
         self.status_is_err = false;
@@ -2659,6 +2670,8 @@ fn handle_action(st: &mut AppState, act: Action) {
         Action::SelectTab(t) => {
             st.tab = t;
             st.show_about = false;
+            st.confirm_unlock_dirs = false;
+            st.confirm_unlock_files = false;
             st.list_scroll = 0;
             st.hover_idx = None;
             st.clear_active_item();
@@ -2670,6 +2683,8 @@ fn handle_action(st: &mut AppState, act: Action) {
             let is_main = st.session.as_ref().map(|s| s.has_audit_priv).unwrap_or(false);
             if is_main {
                 st.settings_subtab = sub;
+                st.confirm_unlock_dirs = false;
+                st.confirm_unlock_files = false;
                 st.hover_idx = None;
                 if sub == SettingsSubTab::General {
                     spawn_autostart_refresh(st);
@@ -2980,9 +2995,9 @@ fn handle_action(st: &mut AppState, act: Action) {
                 Ok(_) => {
                     st.harder_encryption = next;
                     st.status_msg = if next {
-                        "Harder Encryption ON — all folders use full AES-256-GCM (NVMe-bound on GBs)".into()
+                        "Large folders will be fully encrypted (slower to lock).".into()
                     } else {
-                        "Harder Encryption OFF — instant V5 move on >128MB/450+ dirs (unencrypted ACL)".into()
+                        "Large folders will use fast hide (not encrypted).".into()
                     };
                     st.status_is_err = false;
                 }
@@ -3011,9 +3026,9 @@ fn handle_action(st: &mut AppState, act: Action) {
                         ov.set_capture_block(next);
                     }
                     st.status_msg = if next {
-                        "Screen Capture Shield ON — hidden from screenshots, OBS & Chrome RDP".into()
+                        "Screen capture blocked — hidden from screenshots and screen share.".into()
                     } else {
-                        "Screen Capture Shield OFF — visible in Chrome RDP & screen share (re-enable when done)".into()
+                        "Screen capture allowed — visible in remote desktop / screen share.".into()
                     };
                     st.status_is_err = false;
                 }
@@ -3781,6 +3796,75 @@ fn handle_action(st: &mut AppState, act: Action) {
                     unsafe { PostMessageW(hwnd_val as HWND, WM_APP_JOB_DONE, 0, 0) };
                 });
             }
+        }
+        Action::LockEverything => {
+            st.confirm_unlock_dirs = false;
+            st.confirm_unlock_files = false;
+            let (du, _dl) = folder_lock_counts(st);
+            let (fu, _fl) = file_lock_counts(st);
+            if du + fu > 0 {
+                handle_action(st, Action::LockAllItems);
+            } else if st.shield.wants_lock() {
+                if !st.shield.is_admin {
+                    st.tab = Tab::Shield;
+                    st.status_msg = "Windows will ask for admin once to block apps and sites.".into();
+                    st.status_is_err = false;
+                    let owner = st.owner_hwnd();
+                    let _ = handle_shield_action(&mut st.shield, owner, ShieldAction::ToggleLockState);
+                } else {
+                    match st.shield.start_bg_lock_with_trigger("top_lock_everything") {
+                        Ok(()) => {
+                            st.status_msg = "Turning on app & site blocking...".into();
+                            st.status_is_err = false;
+                        }
+                        Err(e) => {
+                            st.status_msg = e;
+                            st.status_is_err = true;
+                        }
+                    }
+                }
+            } else {
+                st.status_msg = "Everything is already locked.".into();
+                st.status_is_err = false;
+            }
+        }
+        Action::RequestUnlockAllDirs => {
+            if st.confirm_unlock_dirs {
+                st.confirm_unlock_dirs = false;
+                handle_action(st, Action::UnlockAllDirs);
+            } else {
+                st.confirm_unlock_dirs = true;
+                st.confirm_unlock_files = false;
+                st.status_msg = "Click 'Confirm?' again to unlock all folders.".into();
+                st.status_is_err = false;
+            }
+        }
+        Action::RequestUnlockAllFiles => {
+            if st.confirm_unlock_files {
+                st.confirm_unlock_files = false;
+                handle_action(st, Action::UnlockAllFiles);
+            } else {
+                st.confirm_unlock_files = true;
+                st.confirm_unlock_dirs = false;
+                st.status_msg = "Click 'Confirm?' again to unlock all files.".into();
+                st.status_is_err = false;
+            }
+        }
+        Action::FixShieldRepair => {
+            st.confirm_unlock_dirs = false;
+            st.confirm_unlock_files = false;
+            let owner = st.owner_hwnd();
+            let _ = handle_shield_action(&mut st.shield, owner, ShieldAction::ForceCleanup);
+            st.status_msg = st.shield.status_line.clone();
+            st.status_is_err = st.shield.status_is_err;
+        }
+        Action::ForceCleanupShield => {
+            st.confirm_unlock_dirs = false;
+            st.confirm_unlock_files = false;
+            let owner = st.owner_hwnd();
+            let _ = handle_shield_action(&mut st.shield, owner, ShieldAction::ForceCleanup);
+            st.status_msg = st.shield.status_line.clone();
+            st.status_is_err = st.shield.status_is_err;
         }
         Action::ToggleAbout => {
             let is_main = st.session.as_ref().map(|s| s.has_audit_priv).unwrap_or(false);
@@ -4712,17 +4796,17 @@ fn paint_mouse_pad(st: &mut AppState, c: &Canvas, x: i32, y: i32, width: i32, av
 }
 
 fn paint_unlocked(st: &mut AppState, c: &Canvas, w: i32, h: i32) {
-    let m = 16;
+    let m = 14;
     let cw = w - m * 2;
     let is_main = st.session.as_ref().map(|s| s.has_audit_priv).unwrap_or(false);
 
-    // Top Utility Header Bar
-    c.draw_glass_card(rect(m, 12, m + cw, 64), 14.0, COL_CARD_TOP, COL_CARD_BOT, COL_BORDER, true);
-    c.draw_workspace_emblem((m + 24) as f32, 38.0, 0.65, true, 0.5);
+    // Top Header Bar (clean disguise kept in Decoy mode)
+    c.draw_glass_card(rect(m, 10, m + cw, 58), 14.0, COL_CARD_TOP, COL_CARD_BOT, COL_BORDER, true);
+    c.draw_workspace_emblem((m + 24) as f32, 34.0, 0.62, true, 0.5);
     c.draw_text(
         st.fonts.f_title,
         COL_TEXT,
-        rect(m + 46, 15, m + 190, 41),
+        rect(m + 45, 13, m + 190, 38),
         "Flock Notes",
         0,
         1,
@@ -4731,7 +4815,7 @@ fn paint_unlocked(st: &mut AppState, c: &Canvas, w: i32, h: i32) {
     c.draw_text(
         st.fonts.f_small,
         COL_DIM,
-        rect(m + 47, 40, m + 190, 58),
+        rect(m + 46, 36, m + 190, 52),
         &format!("v{APP_VERSION}"),
         0,
         1,
@@ -4739,80 +4823,130 @@ fn paint_unlocked(st: &mut AppState, c: &Canvas, w: i32, h: i32) {
     );
 
     if is_main {
-        let limit_secs = st.session.as_ref().map(|s| s.autolock_secs).unwrap_or(DEFAULT_AUTOLOCK_SECS);
-        if st.auto_relock_explorer && st.temp_explorer_peek && has_any_open_folder(st) {
-            let rem = limit_secs.saturating_sub(st.folder_idle_ms / 1000);
-            let frac = (rem as f32) / (limit_secs.max(1) as f32);
-            c.draw_ring((m + cw - 208) as f32, 38.0, 9.0, 2.5, frac, COL_AMBER_BORDER, COL_BORDER);
-            c.draw_text(
-                st.fonts.f_bold,
-                COL_AMBER,
-                rect(m + cw - 192, 14, m + cw - 134, 62),
-                &format!("{rem}s"),
-                0,
-                1,
-                true,
-            );
-        } else if st.auto_relock_explorer {
-            c.draw_pill_badge(
-                rect(m + cw - 216, 25, m + cw - 132, 51),
-                st.fonts.f_small,
-                &format!("Auto {limit_secs}s"),
-                COL_EMERALD,
-                COL_EMERALD_GLOW,
-                COL_EMERALD,
-            );
-        } else {
-            c.draw_pill_badge(
-                rect(m + cw - 216, 25, m + cw - 132, 51),
-                st.fonts.f_small,
-                "Manual",
-                COL_SEALED_INK,
-                COL_SEALED_GLOW,
-                COL_SKY,
-            );
-        }
         push_btn(
             st,
             c,
-            rect(m + cw - 126, 21, m + cw - 92, 55),
+            rect(m + cw - 122, 18, m + cw - 88, 50),
             "i",
             if st.show_about { COL_EMERALD_FILL_TOP } else { COL_INSET_TOP },
             if st.show_about { COL_EMERALD } else { COL_BORDER },
             if st.show_about { COL_WHITE } else { COL_SEALED_INK },
             Action::ToggleAbout,
         );
-        push_btn(st, c, rect(m + cw - 86, 21, m + cw - 10, 55), "Sign Out", COL_CARD_TOP, COL_BORDER, COL_ROSE, Action::LockNow);
+        push_btn(st, c, rect(m + cw - 82, 18, m + cw - 8, 50), "Sign Out", COL_CARD_TOP, COL_BORDER, COL_ROSE, Action::LockNow);
     } else {
         c.draw_pill_badge(
-            rect(m + cw - 190, 25, m + cw - 94, 51),
+            rect(m + cw - 190, 22, m + cw - 94, 46),
             st.fonts.f_small,
             "Local Sync",
             COL_EMERALD,
             COL_EMERALD_GLOW,
             COL_EMERALD,
         );
-        push_btn(st, c, rect(m + cw - 88, 21, m + cw - 10, 55), "Sign Out", COL_CARD_TOP, COL_BORDER, COL_MUTED, Action::LockNow);
+        push_btn(st, c, rect(m + cw - 88, 18, m + cw - 8, 50), "Sign Out", COL_CARD_TOP, COL_BORDER, COL_MUTED, Action::LockNow);
     }
 
-    // Status strip
-    let st_col = if st.busy { COL_AMBER } else if st.status_is_err { COL_ROSE } else { COL_EMERALD };
-    c.draw_dot((m + 8) as f32, 78.0, 3.5, st_col);
-    c.draw_text(st.fonts.f_small, st_col, rect(m + 18, 68, m + cw - 6, 88), &st.status_msg, 0, 1, true);
-
     if matches!(st.purpose, PinPurpose::RekeyActive | PinPurpose::RekeyConfirm) {
+        let st_col = if st.busy { COL_AMBER } else if st.status_is_err { COL_ROSE } else { COL_EMERALD };
+        c.draw_dot((m + 8) as f32, 74.0, 3.5, st_col);
+        c.draw_text(st.fonts.f_small, st_col, rect(m + 18, 64, m + cw - 6, 84), &st.status_msg, 0, 1, true);
         paint_rekey_sheet(st, c, w, h);
         return;
     }
 
-    // Bottom Dock (4 tabs in Main incl. Shield; 3 disguised tabs in Decoy)
-    let nav_y = h - 62;
-    c.draw_glass_card(rect(m, nav_y, m + cw, h - 12), 14.0, COL_CARD_TOP, COL_CARD_BOT, COL_BORDER, true);
+    // Persistent Post-Login Status Bar (MAIN MODE ONLY — hidden in Decoy so "Notes" disguise holds)
+    let body_top = if is_main {
+        let sb_top = 64;
+        let sb_bot = 114;
+        let sb = rect(m, sb_top, m + cw, sb_bot);
+        let (du, dl) = folder_lock_counts(st);
+        let (fu, fl) = file_lock_counts(st);
+        let sh_locked = st.shield.is_locked();
+        let sh_partial = matches!(st.shield.phase, crate::shield_ui::ShieldPhase::Partial { .. });
+        let sh_repair = st.shield.needs_repair();
+        let is_busy = st.busy || st.shield.is_busy();
+        let any_open = du + fu > 0 || !sh_locked;
+        let any_locked = dl + fl > 0 || sh_locked;
+
+        let (pill, p_fg, p_bg, brd) = if sh_repair || sh_partial {
+            ("Needs repair", COL_AMBER, COL_AMBER_GLOW, COL_AMBER_BORDER)
+        } else if is_busy {
+            ("Working…", COL_AMBER, COL_AMBER_GLOW, COL_AMBER_BORDER)
+        } else if any_locked && !any_open {
+            ("All locked", COL_SEALED_INK, COL_SEALED_GLOW, COL_SKY)
+        } else if any_locked && any_open {
+            ("Partly locked", COL_AMBER, COL_AMBER_GLOW, COL_AMBER_BORDER)
+        } else {
+            ("Unlocked", COL_EMERALD, COL_EMERALD_GLOW, COL_EMERALD)
+        };
+        c.draw_glass_card(sb, 12.0, COL_CARD_TOP, COL_CARD_BOT, brd, false);
+        c.draw_pill_badge(rect(sb.left + 8, sb.top + 6, sb.left + 104, sb.top + 26), st.fonts.f_small, pill, p_fg, p_bg, p_fg);
+
+        let auto_lbl = if st.auto_relock_explorer {
+            let lim = st.session.as_ref().map(|s| s.autolock_secs).unwrap_or(DEFAULT_AUTOLOCK_SECS);
+            format!("Auto {lim}s")
+        } else {
+            "Manual".into()
+        };
+        c.draw_text(
+            st.fonts.f_small,
+            COL_DIM,
+            rect(sb.left + 110, sb.top + 6, sb.right - 156, sb.top + 26),
+            &auto_lbl,
+            0,
+            1,
+            true,
+        );
+
+        let summary_line = if st.status_is_err {
+            st.status_msg.clone()
+        } else if st.busy {
+            let live = st.prog.live_status();
+            let pct = if live.finished { 100 } else { ((st.busy_disp_frac.max(live.frac).clamp(0.0, 0.99)) * 100.0).floor() as u32 };
+            format!("{} {pct}%", st.status_msg.trim_end_matches("..."))
+        } else if sh_repair {
+            "Leftover blocking settings — click Fix".into()
+        } else if sh_partial {
+            st.shield.last_warnings.first().cloned().unwrap_or_else(|| "One blocking layer had a warning".into())
+        } else {
+            let item_txt = if du + dl + fu + fl == 0 {
+                "No folders/files yet".to_string()
+            } else {
+                format!("{} open · {} locked", du + fu, dl + fl)
+            };
+            let blk_txt = if sh_locked { "blocking on" } else { "blocking off" };
+            format!("{item_txt} · {blk_txt}")
+        };
+        let s_col = if st.status_is_err { COL_ROSE } else { COL_MUTED };
+        c.draw_text(st.fonts.f_small, s_col, rect(sb.left + 10, sb.top + 27, sb.right - 156, sb.bottom - 5), &summary_line, 0, 1, true);
+
+        if sh_repair || sh_partial {
+            push_btn(st, c, rect(sb.right - 148, sb.top + 8, sb.right - 8, sb.bottom - 8), "Fix", COL_AMBER, COL_AMBER_BORDER, COL_WHITE, Action::FixShieldRepair);
+        } else if is_busy {
+            let bar_rc = rect(sb.right - 148, sb.top + 22, sb.right - 10, sb.top + 28);
+            let live = st.prog.live_status();
+            let el_ms = st.busy_started.map(|t| t.elapsed().as_millis().min(u32::MAX as u128) as u32).unwrap_or(0);
+            c.draw_progress_bar(bar_rc, 3.0, st.busy_disp_frac.max(live.frac).clamp(0.05, 1.0), el_ms, COL_SKY, COL_EMERALD_FILL_TOP, COL_EMERALD);
+        } else if any_open {
+            push_btn(st, c, rect(sb.right - 148, sb.top + 8, sb.right - 8, sb.bottom - 8), "Lock everything", COL_EMERALD_FILL_TOP, COL_EMERALD, COL_WHITE, Action::LockEverything);
+        } else {
+            c.draw_pill_badge(rect(sb.right - 142, sb.top + 11, sb.right - 10, sb.bottom - 11), st.fonts.f_small, "All locked", COL_SEALED_INK, COL_SEALED_GLOW, COL_SKY);
+        }
+        120
+    } else {
+        let st_col = if st.busy { COL_AMBER } else if st.status_is_err { COL_ROSE } else { COL_EMERALD };
+        c.draw_dot((m + 8) as f32, 74.0, 3.5, st_col);
+        c.draw_text(st.fonts.f_small, st_col, rect(m + 18, 64, m + cw - 6, 84), &st.status_msg, 0, 1, true);
+        88
+    };
+
+    // Bottom Dock: 3 plain tabs in Main (Private | Blocked | Settings); 3 disguised tabs in Decoy
+    let nav_y = h - 58;
+    c.draw_glass_card(rect(m, nav_y, m + cw, h - 10), 14.0, COL_CARD_TOP, COL_CARD_BOT, COL_BORDER, true);
     let tabs_vec: Vec<(Tab, &str)> = if is_main {
         vec![
-            (Tab::Folders, "Directories"),
-            (Tab::Files, "Files"),
-            (Tab::Shield, "Shield"),
+            (Tab::Folders, "Private"),
+            (Tab::Shield, "Blocked"),
             (Tab::Settings, "Settings"),
         ]
     } else {
@@ -4826,11 +4960,15 @@ fn paint_unlocked(st: &mut AppState, c: &Canvas, w: i32, h: i32) {
     let nav_w = (cw - 6 * (n_tabs + 1)) / n_tabs;
     for (i, (t, lbl)) in tabs_vec.iter().enumerate() {
         let bx = m + 6 + (i as i32) * (nav_w + 6);
-        let act = st.tab == *t;
+        let act = if is_main && *t == Tab::Folders {
+            matches!(st.tab, Tab::Folders | Tab::Files)
+        } else {
+            st.tab == *t
+        };
         push_btn(
             st,
             c,
-            rect(bx, nav_y + 6, bx + nav_w, h - 18),
+            rect(bx, nav_y + 6, bx + nav_w, h - 16),
             lbl,
             if act { COL_EMERALD_FILL_TOP } else { COL_INSET_TOP },
             if act { COL_EMERALD } else { COL_BORDER },
@@ -4839,12 +4977,12 @@ fn paint_unlocked(st: &mut AppState, c: &Canvas, w: i32, h: i32) {
         );
     }
 
-    let body_rc = rect(m, 92, m + cw, nav_y - 10);
+    let body_rc = rect(m, body_top, m + cw, nav_y - 8);
     if is_main && st.show_about {
         paint_about_panel(st, c, body_rc);
     } else {
         match st.tab {
-            Tab::Folders if is_main => paint_folders_tab(st, c, body_rc),
+            Tab::Folders | Tab::Files if is_main => paint_private_tab(st, c, body_rc),
             Tab::Folders => paint_decoy_snippets_tab(st, c, body_rc),
             Tab::Files => paint_files_tab(st, c, body_rc),
             Tab::Shield if is_main => {
@@ -4863,9 +5001,9 @@ fn paint_unlocked(st: &mut AppState, c: &Canvas, w: i32, h: i32) {
         st.hits.clear();
         let mut hk_hits = Vec::new();
         let modal_title = match st.hotkey_modal_target {
-            HotkeyModalTarget::Vault if st.shield_sync_with_vault => "Vault & Shield Shortcut",
-            HotkeyModalTarget::Vault => "Vault Shortcut Key",
-            HotkeyModalTarget::Shield => "Separate Shield Shortcut",
+            HotkeyModalTarget::Vault if st.shield_sync_with_vault => "Lock everything shortcut",
+            HotkeyModalTarget::Vault => "Private items shortcut",
+            HotkeyModalTarget::Shield => "Blocking shortcut",
         };
         paint_hotkey_modal(modal_title, st.hotkey_draft, st.hotkey_err.as_deref(), c, &st.fonts, w, h, &mut hk_hits);
         for (hr, ha) in hk_hits {
@@ -4898,7 +5036,7 @@ fn paint_about_panel(st: &mut AppState, c: &Canvas, rc: RECT) {
 
     let (cores, avail_mb, tot_mb, _tier) = system_perf_profile();
     let hw_line = format!(
-        "{cores} CPU threads · {avail_mb}/{tot_mb} MB free · Hard Enc: {}",
+        "{cores} CPU threads · {avail_mb}/{tot_mb} MB free · Encrypt large: {}",
         if st.harder_encryption { "ON" } else { "OFF" }
     );
     let hw_rc = rect(rc.left + 14, rc.top + 46, rc.right - 14, rc.top + 92);
@@ -4917,69 +5055,55 @@ fn paint_about_panel(st: &mut AppState, c: &Canvas, rc: RECT) {
         st.fonts.f_small,
         COL_SEALED_INK,
         rect(hw_rc.left + 12, hw_rc.top + 23, hw_rc.right - 12, hw_rc.bottom - 4),
-        "Priority-RAM 64 MB Parallel Stream · Smart Cache Vault ON",
+        "Plain guide to protection modes, permissions & recovery",
         0,
         1,
         true,
     );
 
-    let about_hk = format!("{} Debounced · Single-Instance · Hardlinks", st.hotkey_cfg.display_label());
-    let sections: [(&str, &str, &str, u32, u32); 8] = [
+    let about_hk = format!("Press {} anywhere to lock or unlock everything", st.hotkey_cfg.display_label());
+    let sections: [(&str, &str, &str, u32, u32); 6] = [
         (
-            "HARDER ENCRYPTION (ON)",
-            "Full AES-256-GCM + X25519 Stream (~8-10s / GB)",
-            "Encrypts user code, .git & docs with sync_all() before wipe; unreadable offline or on raw disk.",
+            "LOCKED · ENCRYPTED",
+            "Files & folders unreadable without your passcode",
+            "All standalone files, smaller folders, and large folders when 'Encrypt large folders' is on use strong encryption.",
             COL_EMERALD,
             COL_EMERALD_GLOW,
         ),
         (
-            "SMART HYBRID CACHES",
-            "O(1) Cache Vault for node_modules / .venv / target",
-            "Isolates regenerable dependency caches atomically via X25519 manifest without slow 30k-file walks.",
-            COL_SEALED_INK,
-            COL_SEALED_GLOW,
-        ),
-        (
-            "FAST ENGINE (HARDER ENC OFF)",
-            "<1s V5 Isolation (>128 MB or >450 files, same drive)",
-            "Atomic NTFS move into hidden/system/no-index vault + Win32 ACL + X25519 key. Fast, weaker offline.",
-            COL_SEALED_INK,
-            COL_SEALED_GLOW,
-        ),
-        (
-            "STANDALONE FILES & SMALL DIRS",
-            "Always Full AES-256-GCM + X25519 (FLKFILE1 / V2)",
-            "Small folders (<=128 MB) & individual files on the Files tab always get full 256-bit AEAD encryption.",
-            COL_EMERALD,
-            COL_EMERALD_GLOW,
-        ),
-        (
-            "ZERO-SUBPROCESS ENGINE",
-            "8-Thread Scan · 64M Double-Buf · Native Win32 ACL",
-            "Multi-core tree scan & overlapped I/O with in-process advapi32.dll ACLs (zero icacls.exe spawns).",
+            "HIDDEN · NOT ENCRYPTED",
+            "Fast hide for very large folders (weaker)",
+            "When 'Encrypt large folders' is off, large folders are moved out of sight quickly without encryption. Turn it on for full protection.",
             COL_AMBER,
             COL_AMBER_GLOW,
         ),
         (
-            "ACCESS LAYERS & DECOY STEALTH",
-            "Explorer Overlay / NTFS Deny + Dual PIN Vault",
-            "Explorer gate intercepts folder access. Separate Backup PIN opens isolated Decoy workspace cleanly.",
+            "APP & SITE BLOCKING",
+            "Closes selected apps and blocks websites & alerts",
+            "Leaves multi-tab work windows open. Windows asks for admin permission once when turning blocking on or off.",
             COL_SEALED_INK,
             COL_SEALED_GLOW,
         ),
         (
-            "HOTKEYS & SAFETY GUARDRAILS",
-            about_hk.as_str(),
-            "Extra presses during active lock/unlock are ignored cleanly. Customize shortcut in Settings → Shortcut Key Preference.",
-            COL_MUTED,
-            COL_INSET_BOT,
+            "FORGOT PIN?",
+            "There is no reset or backdoor",
+            "Encrypted vaults cannot be opened without your passcode. Keep your passcode safe, and keep backups of important files.",
+            COL_ROSE,
+            COL_ROSE_GLOW,
         ),
         (
-            "SHIELD & NOTIFICATION GUARD",
-            "WFP + SNI Proxy + IFEO/NTFS + Reversible Notif Mute",
-            "Blocks apps, websites, PWAs, QUIC/DoT/DoH:443 & browser push policies, clears Action Center toasts, and reverts states on unlock.",
-            COL_EMERALD,
-            COL_EMERALD_GLOW,
+            "ONEDRIVE & PHOTOS",
+            "Cloud copies stay visible in OneDrive",
+            "Private photos work best in a local folder outside OneDrive and Pictures so Gallery and cloud history don't keep previews.",
+            COL_AMBER,
+            COL_AMBER_GLOW,
+        ),
+        (
+            "SHORTCUT KEY",
+            about_hk.as_str(),
+            "You can change the shortcut in Settings → General. Extra presses while locking or unlocking are safely ignored.",
+            COL_MUTED,
+            COL_INSET_BOT,
         ),
     ];
 
@@ -5244,6 +5368,288 @@ fn paint_batch_action_bar(
     }
 
     rc.top + 50
+}
+
+fn paint_private_tab(st: &mut AppState, c: &Canvas, rc: RECT) {
+    let w = rc.right - rc.left;
+    let gap = 8;
+    let half_w = (w - gap) / 2;
+
+    // Clean 2-button add bar (no 4-tier lock soup; Lock everything lives in the status bar)
+    push_btn(
+        st,
+        c,
+        rect(rc.left, rc.top, rc.left + half_w, rc.top + 38),
+        "+ Add Folder",
+        COL_EMERALD_FILL_TOP,
+        COL_EMERALD,
+        COL_WHITE,
+        Action::ProtectFolder,
+    );
+    push_btn(
+        st,
+        c,
+        rect(rc.left + half_w + gap, rc.top, rc.right, rc.top + 38),
+        "+ Add File",
+        COL_CARD_TOP,
+        COL_EMERALD,
+        COL_EMERALD,
+        Action::ProtectFiles,
+    );
+
+    let folders = st.session.as_ref().map(|s| s.sealed_folders.clone()).unwrap_or_default();
+    let files = st.session.as_ref().map(|s| s.sealed_files.clone()).unwrap_or_default();
+    let (du, dl) = folder_lock_counts(st);
+    let (fu, fl) = file_lock_counts(st);
+    let autolock = st.session.as_ref().map(|s| s.autolock_secs).unwrap_or(DEFAULT_AUTOLOCK_SECS);
+    let rem = autolock.saturating_sub(st.folder_idle_ms / 1000);
+
+    let body_top = rc.top + 46;
+    if folders.is_empty() && files.is_empty() {
+        let empty_rc = rect(rc.left, body_top, rc.right, rc.bottom);
+        c.draw_glass_card(empty_rc, 14.0, COL_CARD_TOP, COL_CARD_BOT, COL_BORDER, false);
+        c.draw_text(
+            st.fonts.f_ui,
+            COL_MUTED,
+            rect(empty_rc.left + 26, empty_rc.top + 36, empty_rc.right - 26, empty_rc.bottom - 24),
+            "Nothing private added yet.\r\n\r\nClick '+ Add Folder' or '+ Add File' above.\r\nUse 'Lock everything' at the top or Ctrl+Space ×5 anytime.",
+            1,
+            1,
+            false,
+        );
+        return;
+    }
+
+    enum PrivRow {
+        FolderHeader,
+        FolderCard(usize),
+        FileHeader,
+        FileCard(usize),
+    }
+    let mut items: Vec<PrivRow> = Vec::new();
+    if !folders.is_empty() {
+        items.push(PrivRow::FolderHeader);
+        for i in 0..folders.len() {
+            items.push(PrivRow::FolderCard(i));
+        }
+    }
+    if !files.is_empty() {
+        items.push(PrivRow::FileHeader);
+        for i in 0..files.len() {
+            items.push(PrivRow::FileCard(i));
+        }
+    }
+
+    let row_h = |r: &PrivRow| -> i32 {
+        match r {
+            PrivRow::FolderHeader | PrivRow::FileHeader => 28,
+            PrivRow::FolderCard(_) | PrivRow::FileCard(_) => 82,
+        }
+    };
+    let total_rows = items.len();
+    if st.list_scroll >= total_rows {
+        st.list_scroll = total_rows.saturating_sub(1);
+    }
+
+    let list_bot = rc.bottom - 28;
+    let mut y = body_top;
+    let mut drawn = 0usize;
+    for row in items.iter().skip(st.list_scroll) {
+        let rh = row_h(row);
+        if y + rh > list_bot && drawn > 0 {
+            break;
+        }
+        match *row {
+            PrivRow::FolderHeader => {
+                c.draw_text(
+                    st.fonts.f_bold,
+                    COL_TEXT,
+                    rect(rc.left + 2, y + 2, rc.left + 160, y + 26),
+                    &format!("FOLDERS ({})", folders.len()),
+                    0,
+                    1,
+                    true,
+                );
+                let un_lbl = if st.confirm_unlock_dirs { "Confirm?" } else { "Unlock all" };
+                let un_fg = if st.confirm_unlock_dirs { COL_WHITE } else { COL_SEALED_INK };
+                let un_bg = if st.confirm_unlock_dirs { COL_AMBER } else { COL_CARD_TOP };
+                let un_brd = if st.confirm_unlock_dirs { COL_AMBER_BORDER } else { COL_SKY };
+                if du > 0 && dl > 0 {
+                    push_btn(st, c, rect(rc.right - 168, y + 2, rc.right - 88, y + 24), "Lock all", COL_CARD_TOP, COL_AMBER_BORDER, COL_AMBER, Action::LockAllDirs);
+                    push_btn(st, c, rect(rc.right - 82, y + 2, rc.right, y + 24), un_lbl, un_bg, un_brd, un_fg, Action::RequestUnlockAllDirs);
+                } else if du > 0 {
+                    push_btn(st, c, rect(rc.right - 84, y + 2, rc.right, y + 24), "Lock all", COL_CARD_TOP, COL_AMBER_BORDER, COL_AMBER, Action::LockAllDirs);
+                } else if dl > 0 {
+                    push_btn(st, c, rect(rc.right - 88, y + 2, rc.right, y + 24), un_lbl, un_bg, un_brd, un_fg, Action::RequestUnlockAllDirs);
+                }
+            }
+            PrivRow::FolderCard(idx) => {
+                let sf = &folders[idx];
+                let mode = st.folder_mode_cache.get(&sf.id).copied().unwrap_or("AES-256");
+                let is_unenc = sf.is_sealed && mode != "AES-256";
+                let (dot_col, badge_txt, b_fg, b_bg, b_brd) = if !sf.is_sealed {
+                    let lbl = if st.auto_relock_explorer && st.temp_explorer_peek {
+                        format!("Open · {rem}s")
+                    } else {
+                        "Open".into()
+                    };
+                    (COL_EMERALD_FILL_TOP, lbl, COL_EMERALD, COL_EMERALD_GLOW, COL_EMERALD)
+                } else if is_unenc {
+                    (COL_AMBER_BORDER, "Hidden · not encrypted".into(), COL_AMBER, COL_AMBER_GLOW, COL_AMBER_BORDER)
+                } else {
+                    (COL_SKY, "Locked · encrypted".into(), COL_SEALED_INK, COL_SEALED_GLOW, COL_SKY)
+                };
+                let card = rect(rc.left, y, rc.right, y + rh);
+                c.draw_glass_card(card, 11.0, COL_CARD_TOP, COL_CARD_BOT, if is_unenc { COL_AMBER_BORDER } else { COL_BORDER }, false);
+                c.draw_dot((card.left + 14) as f32, (card.top + 18) as f32, 4.0, dot_col);
+                let badge_w = if is_unenc { 148 } else if sf.is_sealed { 130 } else { 78 };
+                c.draw_text(
+                    st.fonts.f_bold,
+                    COL_TEXT,
+                    rect(card.left + 25, card.top + 6, card.right - badge_w - 16, card.top + 28),
+                    &short_name(Path::new(&sf.folder_path)),
+                    0,
+                    1,
+                    true,
+                );
+                c.draw_pill_badge(
+                    rect(card.right - badge_w - 10, card.top + 8, card.right - 10, card.top + 28),
+                    st.fonts.f_small,
+                    &badge_txt,
+                    b_fg,
+                    b_bg,
+                    b_brd,
+                );
+                let cloud_tag = if is_gallery_indexed_media_path(Path::new(&sf.folder_path)) {
+                    " · OneDrive/Photos"
+                } else {
+                    ""
+                };
+                let sub = format!(
+                    "{} · {} files{cloud_tag}",
+                    fmt_size(sf.total_bytes),
+                    sf.file_count,
+                );
+                c.draw_text(st.fonts.f_small, COL_DIM, rect(card.left + 12, card.top + 29, card.right - 12, card.top + 46), &sub, 0, 1, true);
+                if sf.is_sealed {
+                    let bw_u = (card.right - card.left - 30) * 62 / 100;
+                    push_btn(st, c, rect(card.left + 10, card.top + 49, card.left + 10 + bw_u, card.top + 75), "Unlock", COL_SKY, COL_SEALED_INK, COL_WHITE, Action::ToggleFolderLock(idx));
+                    push_btn(st, c, rect(card.left + 18 + bw_u, card.top + 49, card.right - 10, card.top + 75), "Remove", COL_CARD_TOP, COL_BORDER, COL_ROSE, Action::RemoveProtectedFolder(idx));
+                } else {
+                    let iw = card.right - card.left - 20;
+                    let g3 = 6;
+                    let bw3 = (iw - g3 * 2) / 3;
+                    push_btn(st, c, rect(card.left + 10, card.top + 49, card.left + 10 + bw3, card.top + 75), "Open", COL_CARD_TOP, COL_EMERALD, COL_EMERALD, Action::OpenFolderExplorer(idx));
+                    push_btn(st, c, rect(card.left + 10 + bw3 + g3, card.top + 49, card.left + 10 + 2 * bw3 + g3, card.top + 75), "Lock", COL_EMERALD_FILL_TOP, COL_EMERALD, COL_WHITE, Action::ToggleFolderLock(idx));
+                    push_btn(st, c, rect(card.left + 10 + 2 * (bw3 + g3), card.top + 49, card.right - 10, card.top + 75), "Remove", COL_CARD_TOP, COL_BORDER, COL_ROSE, Action::RemoveProtectedFolder(idx));
+                }
+            }
+            PrivRow::FileHeader => {
+                c.draw_text(
+                    st.fonts.f_bold,
+                    COL_TEXT,
+                    rect(rc.left + 2, y + 2, rc.left + 160, y + 26),
+                    &format!("FILES ({})", files.len()),
+                    0,
+                    1,
+                    true,
+                );
+                let un_lbl = if st.confirm_unlock_files { "Confirm?" } else { "Unlock all" };
+                let un_fg = if st.confirm_unlock_files { COL_WHITE } else { COL_SEALED_INK };
+                let un_bg = if st.confirm_unlock_files { COL_AMBER } else { COL_CARD_TOP };
+                let un_brd = if st.confirm_unlock_files { COL_AMBER_BORDER } else { COL_SKY };
+                if fu > 0 && fl > 0 {
+                    push_btn(st, c, rect(rc.right - 168, y + 2, rc.right - 88, y + 24), "Lock all", COL_CARD_TOP, COL_AMBER_BORDER, COL_AMBER, Action::LockAllFiles);
+                    push_btn(st, c, rect(rc.right - 82, y + 2, rc.right, y + 24), un_lbl, un_bg, un_brd, un_fg, Action::RequestUnlockAllFiles);
+                } else if fu > 0 {
+                    push_btn(st, c, rect(rc.right - 84, y + 2, rc.right, y + 24), "Lock all", COL_CARD_TOP, COL_AMBER_BORDER, COL_AMBER, Action::LockAllFiles);
+                } else if fl > 0 {
+                    push_btn(st, c, rect(rc.right - 88, y + 2, rc.right, y + 24), un_lbl, un_bg, un_brd, un_fg, Action::RequestUnlockAllFiles);
+                }
+            }
+            PrivRow::FileCard(idx) => {
+                let sfi = &files[idx];
+                let fp = Path::new(&sfi.file_path);
+                let missing = !sfi.is_sealed && !fp.exists();
+                let (dot_col, badge_txt, b_fg, b_bg, b_brd) = if missing {
+                    (COL_ROSE, "Missing", COL_ROSE, COL_ROSE_GLOW, COL_ROSE_BORDER)
+                } else if sfi.is_sealed {
+                    (COL_SKY, "Locked · encrypted", COL_SEALED_INK, COL_SEALED_GLOW, COL_SKY)
+                } else {
+                    (COL_EMERALD_FILL_TOP, "Open", COL_EMERALD, COL_EMERALD_GLOW, COL_EMERALD)
+                };
+                let card = rect(rc.left, y, rc.right, y + rh);
+                c.draw_glass_card(card, 11.0, COL_CARD_TOP, COL_CARD_BOT, if missing { COL_ROSE_BORDER } else { COL_BORDER }, false);
+                c.draw_dot((card.left + 14) as f32, (card.top + 18) as f32, 4.0, dot_col);
+                let badge_w = if sfi.is_sealed { 130 } else { 78 };
+                c.draw_text(
+                    st.fonts.f_bold,
+                    COL_TEXT,
+                    rect(card.left + 25, card.top + 6, card.right - badge_w - 16, card.top + 28),
+                    &short_name(fp),
+                    0,
+                    1,
+                    true,
+                );
+                c.draw_pill_badge(
+                    rect(card.right - badge_w - 10, card.top + 8, card.right - 10, card.top + 28),
+                    st.fonts.f_small,
+                    badge_txt,
+                    b_fg,
+                    b_bg,
+                    b_brd,
+                );
+                let parent_disp = fp.parent().map(|p| compact_path(p, 34)).unwrap_or_default();
+                let sub = format!("{} · {parent_disp}", fmt_size(sfi.file_bytes));
+                c.draw_text(st.fonts.f_small, COL_DIM, rect(card.left + 12, card.top + 29, card.right - 12, card.top + 46), &sub, 0, 1, true);
+                if sfi.is_sealed {
+                    let bw_u = (card.right - card.left - 30) * 62 / 100;
+                    push_btn(st, c, rect(card.left + 10, card.top + 49, card.left + 10 + bw_u, card.top + 75), "Unlock", COL_SKY, COL_SEALED_INK, COL_WHITE, Action::ToggleFileLock(idx));
+                    push_btn(st, c, rect(card.left + 18 + bw_u, card.top + 49, card.right - 10, card.top + 75), "Remove", COL_CARD_TOP, COL_BORDER, COL_ROSE, Action::RemoveProtectedFile(idx));
+                } else {
+                    let iw = card.right - card.left - 20;
+                    let g3 = 6;
+                    let bw3 = (iw - g3 * 2) / 3;
+                    push_btn(st, c, rect(card.left + 10, card.top + 49, card.left + 10 + bw3, card.top + 75), "Show", COL_CARD_TOP, COL_EMERALD, COL_EMERALD, Action::OpenFileParent(idx));
+                    push_btn(st, c, rect(card.left + 10 + bw3 + g3, card.top + 49, card.left + 10 + 2 * bw3 + g3, card.top + 75), "Lock", COL_EMERALD_FILL_TOP, COL_EMERALD, COL_WHITE, Action::ToggleFileLock(idx));
+                    push_btn(st, c, rect(card.left + 10 + 2 * (bw3 + g3), card.top + 49, card.right - 10, card.top + 75), "Remove", COL_CARD_TOP, COL_BORDER, COL_ROSE, Action::RemoveProtectedFile(idx));
+                }
+            }
+        }
+        y += rh + 7;
+        drawn += 1;
+    }
+
+    let fy = rc.bottom - 24;
+    if st.list_scroll > 0 || st.list_scroll + drawn < total_rows {
+        let can_up = st.list_scroll > 0;
+        let can_dn = st.list_scroll + drawn < total_rows;
+        if can_up {
+            push_btn(st, c, rect(rc.left, fy, rc.left + 80, fy + 22), "▲ Up", COL_CARD_TOP, COL_BORDER, COL_MUTED, Action::ScrollList(-1));
+        }
+        if can_dn {
+            push_btn(st, c, rect(rc.left + 86, fy, rc.left + 166, fy + 22), "▼ Down", COL_CARD_TOP, COL_BORDER, COL_MUTED, Action::ScrollList(1));
+        }
+        c.draw_text(
+            st.fonts.f_small,
+            COL_DIM,
+            rect(rc.left + 174, fy, rc.right, fy + 22),
+            &format!("{}–{} of {} · scroll", st.list_scroll + 1, st.list_scroll + drawn, total_rows),
+            2,
+            1,
+            true,
+        );
+    } else {
+        c.draw_text(
+            st.fonts.f_small,
+            COL_DIM,
+            rect(rc.left + 2, fy, rc.right, fy + 22),
+            &format!("Shortcut: {} locks everything", st.hotkey_cfg.display_label()),
+            0,
+            1,
+            true,
+        );
+    }
 }
 
 fn paint_folders_tab(st: &mut AppState, c: &Canvas, rc: RECT) {
@@ -5721,20 +6127,19 @@ fn paint_settings_tab(st: &mut AppState, c: &Canvas, rc: RECT) {
     let x1 = rc.right - pad;
     let cw = x1 - x0;
 
-    // Sub-tabs matching Shield's Apps | Websites | Safety liquid-glass style
+    // 2 clean sub-tabs: General | Advanced
     let sy = rc.top + 12;
-    let sw = (cw - 12) / 3;
+    let sw = (cw - 8) / 2;
     for (i, (lbl, tb)) in [
         ("General", SettingsSubTab::General),
-        ("Security", SettingsSubTab::Security),
-        ("Keys", SettingsSubTab::Keys),
+        ("Advanced", SettingsSubTab::Security),
     ]
     .into_iter()
     .enumerate()
     {
-        let tx = x0 + (i as i32) * (sw + 6);
-        let tr = rect(tx, sy, if i == 2 { x1 } else { tx + sw }, sy + 30);
-        let act = st.settings_subtab == tb;
+        let tx = x0 + (i as i32) * (sw + 8);
+        let tr = rect(tx, sy, if i == 1 { x1 } else { tx + sw }, sy + 30);
+        let act = st.settings_subtab == tb || (i == 1 && st.settings_subtab == SettingsSubTab::Keys);
         c.draw_glass_card(
             tr,
             8.0,
@@ -5758,69 +6163,62 @@ fn paint_settings_tab(st: &mut AppState, c: &Canvas, rc: RECT) {
         });
     }
 
-    let foot_top = rc.bottom - 50;
+    let foot_top = rc.bottom - 48;
     let body_top = sy + 38;
-    let body_bot = foot_top - 10;
-    let body_h = (body_bot - body_top).max(280);
+    let body_bot = foot_top - 8;
+    let body_h = (body_bot - body_top).max(240);
     let compact = body_h < 390;
 
     match st.settings_subtab {
         SettingsSubTab::General => {
-            let tight = body_h < 360;
-            let idle_h = if tight { 108 } else if compact { 114 } else { 126 };
-            let gap = if tight { 6 } else if compact { 7 } else { 10 };
-            let row_h = if tight { 43 } else if compact { 46 } else { 52 };
-            let row_gap = if tight { 5 } else if compact { 6 } else { 8 };
+            let tight = body_h < 330;
+            let gap = if tight { 6 } else { 8 };
+            let row_h = if tight { 42 } else { 46 };
+            let idle_h = if tight { 82 } else { 96 };
 
-            // Idle Auto-Lock Timeout card
+            // Auto-lock card
             let idle_rc = rect(x0, body_top, x1, body_top + idle_h);
             c.draw_glass_card(idle_rc, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
             c.draw_text(
                 st.fonts.f_bold,
                 COL_TEXT,
-                rect(idle_rc.left + 12, idle_rc.top + 6, idle_rc.right - 92, idle_rc.top + 28),
-                "IDLE AUTO-LOCK TIMEOUT",
+                rect(idle_rc.left + 12, idle_rc.top + 6, idle_rc.right - 72, idle_rc.top + 28),
+                "Auto-lock when idle",
                 0,
                 1,
                 true,
             );
-            let (idle_lbl, idle_fg, idle_bg, idle_brd) = if st.auto_relock_explorer {
-                (format!("{cur_secs}s"), COL_EMERALD, COL_EMERALD_GLOW, COL_EMERALD)
-            } else {
-                ("Manual".into(), COL_SEALED_INK, COL_SEALED_GLOW, COL_SKY)
-            };
-            c.draw_pill_badge(
-                rect(idle_rc.right - 84, idle_rc.top + 6, idle_rc.right - 10, idle_rc.top + 28),
-                st.fonts.f_bold,
-                &idle_lbl,
-                idle_fg,
-                idle_bg,
-                idle_brd,
+            c.draw_toggle_switch(
+                rect(idle_rc.right - 58, idle_rc.top + 7, idle_rc.right - 10, idle_rc.top + 29),
+                st.auto_relock_explorer,
             );
+            st.hits.push(HitTarget {
+                rect: rect(idle_rc.left, idle_rc.top, idle_rc.right, idle_rc.top + 36),
+                action: Action::ToggleAutoRelockExplorer,
+            });
             let idle_sub = if st.auto_relock_explorer {
-                "Auto-locks unused or closed folders after idle delay.".to_string()
+                format!("Locks open folders after {cur_secs}s of no use")
             } else {
-                format!("Manual: stays open until {hk_lbl} or Lock Now.")
+                "Off — folders stay open until you lock them".into()
             };
             c.draw_text(
                 st.fonts.f_small,
                 COL_DIM,
-                rect(idle_rc.left + 12, idle_rc.top + 28, idle_rc.right - 12, idle_rc.top + 44),
+                rect(idle_rc.left + 12, idle_rc.top + 28, idle_rc.right - 12, idle_rc.top + 46),
                 &idle_sub,
                 0,
                 1,
                 true,
             );
-
-            let preset_y = idle_rc.top + if tight { 46 } else { 49 };
-            let preset_h = if tight { 26 } else if compact { 27 } else { 30 };
+            let preset_y = idle_rc.top + if tight { 48 } else { 52 };
+            let preset_h = (idle_rc.bottom - 10 - preset_y).clamp(24, 30);
             let inner_w = cw - 20;
-            let presets = [(15u32, "15s"), (30, "30s"), (60, "60s"), (120, "120s"), (300, "300s")];
+            let presets = [(15u32, "15s"), (30, "30s"), (60, "60s"), (120, "2m"), (300, "5m")];
             let pw = (inner_w - 20) / 5;
             for (i, (secs, lbl)) in presets.iter().enumerate() {
                 let bx = idle_rc.left + 10 + (i as i32) * (pw + 5);
                 let br = if i == 4 { idle_rc.right - 10 } else { bx + pw };
-                let act = cur_secs == *secs;
+                let act = st.auto_relock_explorer && cur_secs == *secs;
                 push_btn(
                     st,
                     c,
@@ -5833,468 +6231,136 @@ fn paint_settings_tab(st: &mut AppState, c: &Canvas, rc: RECT) {
                 );
             }
 
-            let adj_y = preset_y + preset_h + if tight { 4 } else { 6 };
-            let adj_h = (idle_rc.bottom - 7 - adj_y).max(24);
-            let half_w = (inner_w - 6) / 2;
-            push_btn(
-                st,
-                c,
-                rect(idle_rc.left + 10, adj_y, idle_rc.left + 10 + half_w, adj_y + adj_h),
-                "-5 sec",
-                COL_CARD_TOP,
-                COL_BORDER,
-                COL_TEXT,
-                Action::AdjustAutolockSecs(-5),
-            );
-            push_btn(
-                st,
-                c,
-                rect(idle_rc.left + 16 + half_w, adj_y, idle_rc.right - 10, adj_y + adj_h),
-                "+5 sec",
-                COL_CARD_TOP,
-                COL_BORDER,
-                COL_TEXT,
-                Action::AdjustAutolockSecs(5),
-            );
-
-            // General toggles
             let mut ty = idle_rc.bottom + gap;
-            let ov_sub = if st.overlay_enabled {
-                "ON: Overlay in Explorer (new files can save)"
+            let login_sub = if st.autostart_enabled {
+                "Starts quietly in the tray when you sign in"
             } else {
-                "OFF: Strict block (no new files/shots saved)"
+                "Off — open Flock Notes manually"
             };
-            let auto_sub = if st.auto_relock_explorer {
-                "ON: Locks unused folders on idle or dir change".to_string()
-            } else {
-                format!("OFF: Stays open until {hk_lbl} or Lock Now")
-            };
-            let protected = crate::shield::live_guard::is_installed_protected();
-            let elevated = st.shield.is_admin;
-            let task_enabled = st.task_enabled_cached;
-            let login_sub = if task_enabled && protected {
-                format!("Task Scheduler · Admin No-UAC · {hk_lbl}")
-            } else if task_enabled {
-                format!("Task Scheduler active · {hk_lbl} at login")
-            } else if st.autostart_enabled {
-                format!("HKCU Run key · {hk_lbl} (UAC on Shield)")
-            } else if protected {
-                "OFF: Task Scheduler · Admin No-UAC ready".to_string()
-            } else {
-                "OFF: HKCU Run key (standard mode)".to_string()
-            };
-            let toggles = [
-                ("Explorer View Overlay", ov_sub, st.overlay_enabled, Action::ToggleOverlayEnabled),
-                ("Auto-Lock Everything (Idle / Close)", &auto_sub, st.auto_relock_explorer, Action::ToggleAutoRelockExplorer),
-                ("Start Guard at Login", &login_sub, st.autostart_enabled, Action::ToggleAutostart),
-            ];
-            for (title, sub, val, act) in toggles {
-                draw_settings_toggle_row(st, c, x0, x1, ty, row_h, title, sub, val, act);
-                ty += row_h + row_gap;
+            draw_settings_toggle_row(st, c, x0, x1, ty, row_h, "Start at login", login_sub, st.autostart_enabled, Action::ToggleAutostart);
+            ty += row_h + gap;
+
+            // Main shortcut row
+            let hk_rc = rect(x0, ty, x1, ty + row_h);
+            c.draw_glass_card(hk_rc, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+            c.draw_text(st.fonts.f_bold, COL_TEXT, rect(hk_rc.left + 12, hk_rc.top + 4, hk_rc.right - 96, hk_rc.top + row_h / 2 + 1), "Shortcut key", 0, 1, true);
+            c.draw_text(st.fonts.f_small, COL_DIM, rect(hk_rc.left + 12, hk_rc.top + row_h / 2 + 1, hk_rc.right - 96, hk_rc.bottom - 4), &hk_lbl, 0, 1, true);
+            push_btn(st, c, rect(hk_rc.right - 88, hk_rc.top + 8, hk_rc.right - 10, hk_rc.bottom - 8), "Change", COL_CARD_TOP, COL_EMERALD, COL_EMERALD, Action::OpenHotkeyModal);
+            ty += row_h + gap;
+
+            if !st.shield_sync_with_vault && ty + row_h + 44 <= body_bot {
+                let shk_rc = rect(x0, ty, x1, ty + row_h);
+                c.draw_glass_card(shk_rc, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
+                c.draw_text(st.fonts.f_bold, COL_TEXT, rect(shk_rc.left + 12, shk_rc.top + 4, shk_rc.right - 96, shk_rc.top + row_h / 2 + 1), "Blocking shortcut", 0, 1, true);
+                c.draw_text(st.fonts.f_small, COL_DIM, rect(shk_rc.left + 12, shk_rc.top + row_h / 2 + 1, shk_rc.right - 96, shk_rc.bottom - 4), &shk_lbl, 0, 1, true);
+                push_btn(st, c, rect(shk_rc.right - 88, shk_rc.top + 8, shk_rc.right - 10, shk_rc.bottom - 8), "Change", COL_CARD_TOP, COL_SKY, COL_SKY, Action::OpenShieldHotkeyModal);
+                ty += row_h + gap;
             }
 
-            // Compact System Status card
-            let st_top = ty + (gap - row_gap).max(0);
-            let st_bot = (st_top + 96).min(body_bot);
-            if st_bot - st_top >= 58 {
-                let st_rc = rect(x0, st_top, x1, st_bot);
-                c.draw_glass_card(st_rc, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
-                c.draw_text(
-                    st.fonts.f_small,
-                    COL_MUTED,
-                    rect(st_rc.left + 12, st_rc.top + 5, st_rc.right - 92, st_rc.top + 23),
-                    "SYSTEM STATUS",
-                    0,
-                    1,
-                    true,
-                );
-                let (mode_lbl, mode_col, mode_bg) = if protected && elevated {
-                    ("Protected", COL_EMERALD, COL_EMERALD_GLOW)
-                } else {
-                    ("Standard", COL_SEALED_INK, COL_SEALED_GLOW)
-                };
-                c.draw_pill_badge(
-                    rect(st_rc.right - 84, st_rc.top + 5, st_rc.right - 10, st_rc.top + 22),
-                    st.fonts.f_small,
-                    mode_lbl,
-                    mode_col,
-                    mode_bg,
-                    mode_col,
-                );
-
-                let (auto_val, auto_col) = if task_enabled {
-                    ("Scheduled", COL_EMERALD)
-                } else if st.autostart_enabled {
-                    ("HKCU Run", COL_SEALED_INK)
-                } else {
-                    ("Disabled", COL_DIM)
-                };
-                let tiles = [
-                    (
-                        "INSTALL",
-                        if protected { "Program Files" } else { "Standard" },
-                        if protected { COL_EMERALD } else { COL_MUTED },
-                    ),
-                    (
-                        "ELEVATION",
-                        if elevated { "Admin" } else { "Standard" },
-                        if elevated { COL_EMERALD } else { COL_AMBER },
-                    ),
-                    ("AUTO-START", auto_val, auto_col),
-                ];
-                let tile_top = st_rc.top + 26;
-                let tile_bot = st_rc.bottom - 8;
-                let tile_w = (st_rc.right - st_rc.left - 20 - 12) / 3;
-                for (i, (k, v, vc)) in tiles.into_iter().enumerate() {
-                    let tx = st_rc.left + 10 + (i as i32) * (tile_w + 6);
-                    let tr = rect(
-                        tx,
-                        tile_top,
-                        if i == 2 { st_rc.right - 10 } else { tx + tile_w },
-                        tile_bot,
-                    );
-                    c.draw_glass_card(tr, 8.0, COL_CARD_TOP, COL_CARD_BOT, COL_BORDER, false);
-                    let tmid = tr.top + (tr.bottom - tr.top) / 2;
-                    c.draw_text(
-                        st.fonts.f_small,
-                        COL_DIM,
-                        rect(tr.left + 4, tr.top + 2, tr.right - 4, tmid),
-                        k,
-                        1,
-                        1,
-                        true,
-                    );
-                    c.draw_text(
-                        st.fonts.f_small,
-                        vc,
-                        rect(tr.left + 4, tmid - 2, tr.right - 4, tr.bottom - 2),
-                        v,
-                        1,
-                        1,
-                        true,
-                    );
-                }
-            }
+            let rekey_h = (body_bot - ty).clamp(34, 42);
+            push_btn(
+                st,
+                c,
+                rect(x0, ty, x1, ty + rekey_h),
+                "Change passcode",
+                COL_EMERALD_FILL_TOP,
+                COL_EMERALD,
+                COL_WHITE,
+                Action::StartRekey,
+            );
         }
-        SettingsSubTab::Security => {
-            let tight = body_h < 360;
-            let row_h = if tight { 40 } else if compact { 43 } else { 47 };
-            let row_gap = if tight { 5 } else if compact { 6 } else { 7 };
-            let sec_gap = if tight { 6 } else if compact { 7 } else { 9 };
+        SettingsSubTab::Security | SettingsSubTab::Keys => {
+            let tight = body_h < 330;
+            let row_h = if tight { 36 } else if compact { 42 } else { 46 };
+            let row_gap = if tight { 4 } else { 6 };
 
-            let (open_cnt, open_bytes, open_est) = st
-                .session
-                .as_ref()
-                .map(|s| {
-                    let mut cnt = 0usize;
-                    let mut bsum = 0u64;
-                    let mut esum = 0u32;
-                    for sf in s.sealed_folders.iter().filter(|f| !f.is_sealed) {
-                        cnt += 1;
-                        bsum = bsum.saturating_add(sf.total_bytes);
-                        let (_, e) = estimate_folder_lock_secs(
-                            Path::new(&sf.folder_path),
-                            sf.file_count,
-                            sf.total_bytes,
-                            st.harder_encryption,
-                        );
-                        esum = esum.saturating_add(e);
-                    }
-                    (cnt, bsum, esum)
-                })
-                .unwrap_or((0, 0, 0));
             let hard_sub = if st.harder_encryption {
-                if open_cnt > 0 {
-                    format!(
-                        "ON: AES-256 user files + O(1) cache · ~{}",
-                        format_eta_compact(open_est.max(1))
-                    )
-                } else {
-                    "ON: Full AES-256 + O(1) cache isolation".into()
-                }
-            } else if open_cnt > 0 && open_est == 0 {
-                format!(
-                    "OFF: <1s V5 ({} · unencrypted ACL only)",
-                    fmt_size(open_bytes)
-                )
+                "On: full encryption (slower on huge folders)"
             } else {
-                "OFF: <1s V5 on large dirs · unencrypted ACL".into()
+                "Off: fast hide on large folders (not encrypted)"
             };
             let sync_sub = if st.shield_sync_with_vault {
-                format!("ON: {hk_lbl} & same passcode lock/unlock both")
+                "On: Lock everything also turns on blocking"
             } else {
-                format!("OFF: Shield key {shk_lbl} · same passcode")
+                "Off: control blocking separately"
             };
-
             let cap_sub = if st.capture_block {
-                "ON: Blocks screenshots, OBS & Chrome RDP".to_string()
+                "On: hidden from screenshots & screen share"
             } else {
-                "OFF: Visible in Chrome RDP / screen share".to_string()
+                "Off: visible in remote desktop (RDP)"
             };
-            let scramble_sub = "Shuffle keypad digit order on lock screens".to_string();
+            let ov_sub = if st.overlay_enabled {
+                "On: covers files inside Explorer (legacy)"
+            } else {
+                "Off: blocks folder access directly (recommended)"
+            };
             let mut ty = body_top;
             let toggles = [
-                ("Block Screen Capture (Anti-RDP)", &cap_sub, st.capture_block, Action::ToggleCaptureBlock),
-                ("Harder Encryption (Full AES-256)", &hard_sub, st.harder_encryption, Action::ToggleHarderEncryption),
-                ("Lock Shield with Files & Folders", &sync_sub, st.shield_sync_with_vault, Action::ToggleShieldSync),
-                ("Scramble Keypad", &scramble_sub, st.scramble_pad, Action::ToggleScramble),
+                ("Encrypt large folders", hard_sub, st.harder_encryption, Action::ToggleHarderEncryption),
+                ("Link blocking to Lock everything", sync_sub, st.shield_sync_with_vault, Action::ToggleShieldSync),
+                ("Block screen capture", cap_sub, st.capture_block, Action::ToggleCaptureBlock),
+                ("Legacy Explorer overlay", ov_sub, st.overlay_enabled, Action::ToggleOverlayEnabled),
             ];
             for (title, sub, val, act) in toggles {
                 draw_settings_toggle_row(st, c, x0, x1, ty, row_h, title, sub, val, act);
                 ty += row_h + row_gap;
             }
 
-            // Smart Revert & Protection info card
-            let info_top = ty + (sec_gap - row_gap).max(0);
-            let about_h = if tight { 32 } else if compact { 34 } else { 36 };
-            let rekey_h = if tight { 34 } else if compact { 36 } else { 38 };
-            let btn_gap = if tight { 5 } else if compact { 6 } else { 8 };
-            let btns_need = about_h + btn_gap + rekey_h;
-            let info_h = (body_bot - btns_need - sec_gap - info_top).clamp(64, 88);
-            let info_rc = rect(x0, info_top, x1, info_top + info_h);
+            let btn_h = if tight { 28 } else { 34 };
+            let btn_gap = 6;
+            let info_h = (body_bot - btn_h - btn_gap - ty - 4).clamp(60, 82);
+            let info_rc = rect(x0, ty + 2, x1, ty + 2 + info_h);
             c.draw_glass_card(info_rc, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
             c.draw_text(
                 st.fonts.f_bold,
-                if st.capture_block { COL_EMERALD } else { COL_AMBER },
-                rect(info_rc.left + 12, info_rc.top + 8, info_rc.right - 98, info_rc.top + 27),
-                "SMART REVERT & PROTECTION",
+                COL_SEALED_INK,
+                rect(info_rc.left + 12, info_rc.top + 5, info_rc.right - 12, info_rc.top + 21),
+                "HELP & FORGOT PIN",
                 0,
                 1,
                 true,
             );
-            c.draw_pill_badge(
-                rect(info_rc.right - 92, info_rc.top + 7, info_rc.right - 10, info_rc.top + 26),
-                st.fonts.f_small,
-                if !st.capture_block {
-                    "RDP ON"
-                } else if shield_ok {
-                    "WDA=17 OK"
-                } else {
-                    "CHECK"
-                },
-                if shield_ok { COL_EMERALD } else { COL_AMBER },
-                if shield_ok { COL_EMERALD_GLOW } else { COL_AMBER_GLOW },
-                if shield_ok { COL_EMERALD } else { COL_AMBER_BORDER },
-            );
             c.draw_text(
                 st.fonts.f_small,
                 COL_MUTED,
-                rect(info_rc.left + 12, info_rc.top + 30, info_rc.right - 12, info_rc.bottom - 6),
-                if st.capture_block {
-                    "WDA=17 capture shield ON · Clean Remove reverts ACL + H/S/R/I + desktop.ini · Auto-restore on exit · Diagnostics: shield-events.log (Admin)"
-                } else {
-                    "Capture shield OFF (Chrome RDP allowed) · Clean Remove reverts ACL + H/S/R/I · Auto-restore on exit · Diagnostics: shield-events.log (Admin)"
-                },
+                rect(info_rc.left + 12, info_rc.top + 22, info_rc.right - 12, info_rc.bottom - 4),
+                "No backdoor — encrypted files need your PIN. Admin is asked once for blocking.",
                 0,
                 0,
                 false,
             );
 
-            let by = info_rc.bottom + sec_gap;
+            let by = info_rc.bottom + btn_gap;
+            let bw = (cw - 8) / 2;
             push_btn(
                 st,
                 c,
-                rect(x0, by, x1, by + about_h),
-                "About / Timings",
+                rect(x0, by, x0 + bw, (by + btn_h).min(body_bot)),
+                "Turn off all blocking",
+                if st.shield.is_locked() || st.shield.needs_repair() { COL_AMBER } else { COL_CARD_TOP },
+                COL_AMBER_BORDER,
+                if st.shield.is_locked() || st.shield.needs_repair() { COL_WHITE } else { COL_AMBER },
+                Action::ForceCleanupShield,
+            );
+            push_btn(
+                st,
+                c,
+                rect(x0 + bw + 8, by, x1, (by + btn_h).min(body_bot)),
+                "About & details",
                 COL_CARD_TOP,
                 COL_BORDER_STRONG,
                 COL_SEALED_INK,
                 Action::ToggleAbout,
-            );
-            let ry = by + about_h + btn_gap;
-            push_btn(
-                st,
-                c,
-                rect(x0, ry, x1, (ry + rekey_h).min(body_bot)),
-                "Change Main Passcode",
-                COL_EMERALD_FILL_TOP,
-                COL_EMERALD,
-                COL_WHITE,
-                Action::StartRekey,
-            );
-        }
-        SettingsSubTab::Keys => {
-            let tight = body_h < 360;
-            let gap = if tight { 7 } else if compact { 9 } else { 12 };
-            let vault_h = if tight { 74 } else if compact { 78 } else { 86 };
-            let shield_h = if tight { 98 } else if compact { 104 } else { 112 };
-            let rekey_h = if tight { 38 } else if compact { 40 } else { 42 };
-
-            // Primary / Vault Shortcut card
-            let v_rc = rect(x0, body_top, x1, body_top + vault_h);
-            c.draw_glass_card(v_rc, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
-            c.draw_text(
-                st.fonts.f_bold,
-                COL_TEXT,
-                rect(v_rc.left + 12, v_rc.top + 8, v_rc.right - 104, v_rc.top + 28),
-                "PRIMARY / VAULT SHORTCUT",
-                0,
-                1,
-                true,
-            );
-            c.draw_pill_badge(
-                rect(v_rc.right - 98, v_rc.top + 8, v_rc.right - 10, v_rc.top + 26),
-                st.fonts.f_small,
-                if st.shield_sync_with_vault { "Master" } else { "Vault Only" },
-                COL_EMERALD,
-                COL_EMERALD_GLOW,
-                COL_EMERALD,
-            );
-            let v_row_top = v_rc.top + if tight { 34 } else { 38 };
-            let v_row_bot = v_rc.bottom - if tight { 9 } else { 12 };
-            c.draw_pill_badge(
-                rect(v_rc.left + 12, v_row_top, v_rc.right - 110, v_row_bot),
-                st.fonts.f_bold,
-                &hk_lbl,
-                COL_EMERALD,
-                COL_EMERALD_GLOW,
-                COL_EMERALD,
-            );
-            push_btn(
-                st,
-                c,
-                rect(v_rc.right - 100, v_row_top, v_rc.right - 12, v_row_bot),
-                "Change",
-                COL_CARD_TOP,
-                COL_EMERALD,
-                COL_EMERALD,
-                Action::OpenHotkeyModal,
-            );
-
-            // Shield Shortcut card
-            let s_top = v_rc.bottom + gap;
-            let s_rc = rect(x0, s_top, x1, s_top + shield_h);
-            let s_accent = if st.shield_sync_with_vault { COL_EMERALD } else { COL_SKY };
-            c.draw_glass_card(s_rc, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
-            c.draw_text(
-                st.fonts.f_bold,
-                COL_TEXT,
-                rect(s_rc.left + 12, s_rc.top + 8, s_rc.right - 110, s_rc.top + 28),
-                "SHIELD SHORTCUT",
-                0,
-                1,
-                true,
-            );
-            c.draw_pill_badge(
-                rect(s_rc.right - 104, s_rc.top + 8, s_rc.right - 10, s_rc.top + 26),
-                st.fonts.f_small,
-                if st.shield_sync_with_vault { "SYNCED" } else { "SEPARATE" },
-                if st.shield_sync_with_vault { COL_EMERALD } else { COL_SEALED_INK },
-                if st.shield_sync_with_vault { COL_EMERALD_GLOW } else { COL_SEALED_GLOW },
-                s_accent,
-            );
-            let s_r1_top = s_rc.top + if tight { 32 } else { 36 };
-            let s_r1_bot = s_r1_top + if tight { 26 } else { 29 };
-            let s_r2_top = s_r1_bot + if tight { 6 } else { 8 };
-            let s_r2_bot = (s_rc.bottom - if tight { 8 } else { 10 }).max(s_r2_top + 24);
-            if st.shield_sync_with_vault {
-                c.draw_pill_badge(
-                    rect(s_rc.left + 12, s_r1_top, s_rc.right - 12, s_r1_bot),
-                    st.fonts.f_small,
-                    "Linked with Vault Key",
-                    COL_EMERALD,
-                    COL_EMERALD_GLOW,
-                    COL_EMERALD,
-                );
-                push_btn(
-                    st,
-                    c,
-                    rect(s_rc.left + 12, s_r2_top, s_rc.right - 12, s_r2_bot),
-                    "Use Separate Key",
-                    COL_CARD_TOP,
-                    COL_BORDER_STRONG,
-                    COL_TEXT,
-                    Action::ToggleShieldSync,
-                );
-            } else {
-                c.draw_pill_badge(
-                    rect(s_rc.left + 12, s_r1_top, s_rc.right - 110, s_r1_bot),
-                    st.fonts.f_bold,
-                    &shk_lbl,
-                    COL_SEALED_INK,
-                    COL_SEALED_GLOW,
-                    COL_SKY,
-                );
-                push_btn(
-                    st,
-                    c,
-                    rect(s_rc.right - 100, s_r1_top, s_rc.right - 12, s_r1_bot),
-                    "Change",
-                    COL_CARD_TOP,
-                    COL_SKY,
-                    COL_SKY,
-                    Action::OpenShieldHotkeyModal,
-                );
-                push_btn(
-                    st,
-                    c,
-                    rect(s_rc.left + 12, s_r2_top, s_rc.right - 12, s_r2_bot),
-                    "Link with Vault Key",
-                    COL_CARD_TOP,
-                    COL_EMERALD,
-                    COL_EMERALD,
-                    Action::ToggleShieldSync,
-                );
-            }
-
-            // Shared Passcode card
-            let p_top = s_rc.bottom + gap;
-            let p_h = (body_bot - rekey_h - gap - p_top).clamp(72, 102);
-            let p_rc = rect(x0, p_top, x1, p_top + p_h);
-            c.draw_glass_card(p_rc, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
-            c.draw_text(
-                st.fonts.f_bold,
-                COL_EMERALD,
-                rect(p_rc.left + 12, p_rc.top + 8, p_rc.right - 98, p_rc.top + 28),
-                "SHARED PASSCODE",
-                0,
-                1,
-                true,
-            );
-            c.draw_pill_badge(
-                rect(p_rc.right - 92, p_rc.top + 8, p_rc.right - 10, p_rc.top + 26),
-                st.fonts.f_small,
-                "ISOLATED",
-                COL_SEALED_INK,
-                COL_SEALED_GLOW,
-                COL_SKY,
-            );
-            c.draw_text(
-                st.fonts.f_small,
-                COL_MUTED,
-                rect(p_rc.left + 12, p_rc.top + 32, p_rc.right - 12, p_rc.bottom - 8),
-                "Same main passcode unlocks both Vault & Shield. Backup/Decoy PIN never reveals or unlocks Shield.",
-                0,
-                0,
-                false,
-            );
-
-            let ry = p_rc.bottom + gap;
-            push_btn(
-                st,
-                c,
-                rect(x0, ry, x1, (ry + rekey_h).min(body_bot)),
-                "Change Main Passcode",
-                COL_EMERALD_FILL_TOP,
-                COL_EMERALD,
-                COL_WHITE,
-                Action::StartRekey,
             );
         }
     }
 
     let foot = rect(x0, foot_top, x1, rc.bottom - 10);
     c.draw_glass_card(foot, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
-    let foot_lbl = if st.shield.is_locked() {
-        format!("{hk_lbl} · Shield LOCKED")
-    } else if st.shield_sync_with_vault {
-        format!("{hk_lbl} · Shield linked")
-    } else {
-        format!("{hk_lbl} · Shield: {shk_lbl}")
-    };
-    c.draw_dot((foot.left + 14) as f32, (foot.top + 20) as f32, 3.5, if shield_ok { COL_EMERALD } else { COL_AMBER_BORDER });
-    c.draw_text(st.fonts.f_small, COL_MUTED, rect(foot.left + 24, foot.top, foot.right - 118, foot.bottom), &foot_lbl, 0, 1, true);
-    push_btn(st, c, rect(foot.right - 112, foot.top + 4, foot.right - 6, foot.bottom - 4), "Quit FLOCK", COL_CARD_TOP, COL_BORDER, COL_ROSE, Action::QuitApp);
+    let foot_lbl = format!("Flock Notes v{APP_VERSION} · {}", if st.shield.is_locked() { "Blocking on" } else { "Ready" });
+    c.draw_dot((foot.left + 14) as f32, (foot.top + 19) as f32, 3.5, if shield_ok { COL_EMERALD } else { COL_AMBER_BORDER });
+    c.draw_text(st.fonts.f_small, COL_MUTED, rect(foot.left + 24, foot.top, foot.right - 114, foot.bottom), &foot_lbl, 0, 1, true);
+    push_btn(st, c, rect(foot.right - 108, foot.top + 4, foot.right - 6, foot.bottom - 4), "Quit app", COL_CARD_TOP, COL_BORDER, COL_ROSE, Action::QuitApp);
 }
 
 fn draw_settings_toggle_row(
@@ -7052,19 +7118,22 @@ mod tests {
             st.app_unlocked = true;
             st.status_msg = "Workspace unlocked".into();
             st.tab = Tab::Folders;
-            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-folders.png"));
+            st.folder_mode_cache.insert(1, "Fast ACL");
+            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-private.png"));
+            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, 560, &dir.join("compact-private.png"));
+            st.confirm_unlock_dirs = true;
+            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-private-confirm.png"));
+            st.confirm_unlock_dirs = false;
             st.show_about = true;
             render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-about.png"));
             st.show_about = false;
-            st.tab = Tab::Files;
-            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-files.png"));
             st.tab = Tab::Shield;
             st.shield.subtab = crate::shield_ui::ShieldSubTab::Apps;
-            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-shield-apps.png"));
+            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-blocked-apps.png"));
             st.shield.subtab = crate::shield_ui::ShieldSubTab::Websites;
-            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-shield-sites.png"));
+            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-blocked-sites.png"));
             st.shield.subtab = crate::shield_ui::ShieldSubTab::Safety;
-            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-shield-safety.png"));
+            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-blocked-options.png"));
             st.tab = Tab::Settings;
             let orig_sync = st.shield_sync_with_vault;
             st.settings_subtab = SettingsSubTab::General;
@@ -7072,21 +7141,15 @@ mod tests {
             let orig_auto = st.autostart_enabled;
             st.task_enabled_cached = true;
             st.autostart_enabled = true;
-            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-settings.png"));
             render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-settings-general.png"));
+            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, 560, &dir.join("compact-settings-general.png"));
             st.task_enabled_cached = orig_task;
             st.autostart_enabled = orig_auto;
             st.settings_subtab = SettingsSubTab::Security;
-            st.capture_block = true;
-            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-settings-security.png"));
             st.capture_block = false;
-            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-settings-security-rdp.png"));
+            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-settings-advanced.png"));
+            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, 560, &dir.join("compact-settings-advanced.png"));
             st.capture_block = true;
-            st.settings_subtab = SettingsSubTab::Keys;
-            st.shield_sync_with_vault = true;
-            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-settings-keys.png"));
-            st.shield_sync_with_vault = false;
-            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-settings-keys-sep.png"));
             st.shield_sync_with_vault = orig_sync;
             st.hotkey_modal = true;
             render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-settings-hotkey.png"));

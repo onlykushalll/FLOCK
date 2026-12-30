@@ -2,7 +2,7 @@ use crate::defense::{is_system_low_memory, lower_worker_thread_priority};
 use crate::gfx::{
     argb, format_eta_compact, wide, Canvas, FontPack, COL_AMBER, COL_AMBER_BORDER, COL_AMBER_GLOW,
     COL_BORDER, COL_BORDER_STRONG, COL_CARD_BOT, COL_CARD_TOP, COL_DIM, COL_EMERALD, COL_EMERALD_FILL_TOP, COL_EMERALD_GLOW,
-    COL_INSET_TOP, COL_MUTED, COL_ROSE, COL_ROSE_GLOW, COL_SEALED_GLOW, COL_SEALED_INK, COL_SKY,
+    COL_INSET_TOP, COL_MUTED, COL_ROSE, COL_ROSE_GLOW, COL_SEALED_GLOW, COL_SKY,
     COL_TEXT, COL_WHITE,
 };
 use crate::legacy::{available_phys_ram_bytes, HotkeyConfig};
@@ -19,7 +19,7 @@ use crate::shield::domain_hash::{
 use crate::shield::live_guard::{
     cleanup_single_app_leftovers, clear_shield_pin, engage_live_lock,
     has_active_wfp_session, has_pending_recovery, has_shield_pin,
-    has_stale_shield_state_fast, is_installed_protected, is_safe_exe_restore_path,
+    has_stale_shield_state_fast, is_safe_exe_restore_path,
     load_or_create_domain_salt, load_shield_rules, log_shield_event, release_live_lock,
     restart_chromium_browsers_gracefully, save_shield_pin, save_shield_rules, verify_shield_pin,
     LIVE_DOMAIN_SALT,
