@@ -932,6 +932,7 @@ fn write_hotkey_cfg_to_magic(
 
 /// Estimates lock duration in seconds for UI transparency based on live hardware throughput
 /// (RAM-aware async AES-256-GCM pipeline + multi-thread wipe; <1s for O(1) V5 moves).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn estimate_folder_lock_secs(
     folder_p: &Path,
     file_count: u32,

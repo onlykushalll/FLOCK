@@ -486,6 +486,7 @@ pub fn unlock_container(
 /// Strictly read-only vault unlock (used by standalone recovery/verification tooling):
 /// evaluates both slots identically in constant time but NEVER mutates `path` on disk
 /// (no failure log writes, no audit ring drain save, no noise appends).
+#[allow(dead_code)]
 pub fn unlock_container_readonly(
     path: &Path,
     password: &[u8],

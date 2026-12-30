@@ -22,7 +22,7 @@ use crate::hud::{
 use crate::legacy::{
     auto_lock_config_enabled, capture_block_config_enabled, clear_auth_fail_persistent,
     default_shield_hotkey, default_vault_container_path, estimate_dirs_workload,
-    estimate_files_workload, estimate_folder_lock_secs,
+    estimate_files_workload,
     estimate_session_workload, harder_encryption_config_enabled, hotkey_config,
     list_fguard_dpapi_entries, list_guard_dpapi_entries, load_guard_hashes,
     lock_all_unlocked_combined_v3_with_prog, lock_guard_paths_on_exit, name_sha256,
@@ -267,7 +267,6 @@ enum Action {
     DeleteItem,
     LockNow,
     SetAutolockSecs(u32),
-    AdjustAutolockSecs(i32),
     ToggleOverlayEnabled,
     ToggleAutoRelockExplorer,
     ToggleHarderEncryption,
@@ -2878,25 +2877,6 @@ fn handle_action(st: &mut AppState, act: Action) {
             if let Some(ref mut sess) = st.session {
                 let prev = sess.autolock_secs;
                 sess.autolock_secs = secs.clamp(5, 3600);
-                match sess.save_container() {
-                    Ok(_) => {
-                        st.folder_idle_ms = 0;
-                        st.status_msg = format!("Idle auto-lock set to {}s", sess.autolock_secs);
-                        st.status_is_err = false;
-                    }
-                    Err(e) => {
-                        sess.autolock_secs = prev;
-                        st.status_msg = format!("Could not save idle timeout: {e}");
-                        st.status_is_err = true;
-                    }
-                }
-            }
-        }
-        Action::AdjustAutolockSecs(delta) => {
-            if let Some(ref mut sess) = st.session {
-                let prev = sess.autolock_secs;
-                let next = (sess.autolock_secs as i32 + delta).clamp(5, 3600) as u32;
-                sess.autolock_secs = next;
                 match sess.save_container() {
                     Ok(_) => {
                         st.folder_idle_ms = 0;
@@ -5649,167 +5629,6 @@ fn paint_private_tab(st: &mut AppState, c: &Canvas, rc: RECT) {
             1,
             true,
         );
-    }
-}
-
-fn paint_folders_tab(st: &mut AppState, c: &Canvas, rc: RECT) {
-    let (dir_unlocked, dir_locked) = folder_lock_counts(st);
-    let list_top = paint_batch_action_bar(
-        st,
-        c,
-        rc,
-        "+ Protect Dir",
-        "+ Protect Dir",
-        "Lock All Dirs",
-        "Unlock All Dirs",
-        "Processing Dirs...",
-        Action::ProtectFolder,
-        Action::LockAllDirs,
-        Action::UnlockAllDirs,
-        dir_unlocked > 0,
-        dir_locked > 0,
-    );
-
-    // Direct flat layout (zero outer container wrapper around item cards)
-    c.draw_text(
-        st.fonts.f_bold,
-        COL_TEXT,
-        rect(rc.left + 2, list_top + 2, rc.left + 220, list_top + 24),
-        "GUARDED DIRECTORIES",
-        0,
-        1,
-        true,
-    );
-    c.draw_text(
-        st.fonts.f_small,
-        COL_DIM,
-        rect(rc.left + 224, list_top + 2, rc.right - 2, list_top + 24),
-        &format!("{} toggles all", st.hotkey_cfg.display_label()),
-        2,
-        1,
-        true,
-    );
-
-    let rows = st.session.as_ref().map(|s| s.sealed_folders.clone()).unwrap_or_default();
-    let autolock = st.session.as_ref().map(|s| s.autolock_secs).unwrap_or(DEFAULT_AUTOLOCK_SECS);
-    let rem = autolock.saturating_sub(st.folder_idle_ms / 1000);
-
-    if rows.is_empty() {
-        let empty_rc = rect(rc.left, list_top + 30, rc.right, rc.bottom);
-        c.draw_glass_card(empty_rc, 14.0, COL_CARD_TOP, COL_CARD_BOT, COL_BORDER, false);
-        c.draw_text(
-            st.fonts.f_ui,
-            COL_MUTED,
-            rect(empty_rc.left + 28, empty_rc.top + 40, empty_rc.right - 28, empty_rc.bottom - 24),
-            "No directories guarded yet.\r\n\r\nClick '+ Protect Directory' to guard Downloads or any project.\r\nAll items lock & unlock together on Ctrl+Space ×5 or Lock/Unlock All.",
-            1,
-            1,
-            false,
-        );
-        return;
-    }
-
-    let body_top = list_top + 30;
-    let card_h = 90;
-    let gap = 8;
-    let max_cards = ((rc.bottom - body_top - 32) / (card_h + gap)).max(1) as usize;
-    if st.list_scroll >= rows.len() {
-        st.list_scroll = rows.len().saturating_sub(1);
-    }
-    let mut ry = body_top;
-    for (idx, sf) in rows.iter().skip(st.list_scroll).take(max_cards).enumerate() {
-        let real_idx = idx + st.list_scroll;
-        let is_strict = sf.is_sealed && !st.overlay_enabled;
-        let card = rect(rc.left, ry, rc.right, ry + card_h);
-        let brd = if is_strict { COL_ROSE_BORDER } else { COL_BORDER };
-        c.draw_glass_card(card, 12.0, COL_CARD_TOP, COL_CARD_BOT, brd, true);
-        c.draw_dot(
-            (card.left + 16) as f32,
-            (card.top + 20) as f32,
-            4.5,
-            if is_strict { COL_ROSE } else if sf.is_sealed { COL_SKY } else { COL_EMERALD_FILL_TOP },
-        );
-
-        let fname = short_name(Path::new(&sf.folder_path));
-        c.draw_text(st.fonts.f_bold, COL_TEXT, rect(card.left + 28, card.top + 8, card.right - 118, card.top + 32), &fname, 0, 1, true);
-        let badge_txt = if is_strict {
-            "No Access".into()
-        } else if sf.is_sealed {
-            "Locked".into()
-        } else if st.auto_relock_explorer && st.temp_explorer_peek {
-            format!("Open · {rem}s")
-        } else {
-            "Unlocked".into()
-        };
-        c.draw_pill_badge(
-            rect(card.right - 110, card.top + 9, card.right - 12, card.top + 31),
-            st.fonts.f_small,
-            &badge_txt,
-            if is_strict { COL_ROSE } else if sf.is_sealed { COL_SEALED_INK } else { COL_EMERALD },
-            if is_strict { COL_ROSE_GLOW } else if sf.is_sealed { COL_SEALED_GLOW } else { COL_EMERALD_GLOW },
-            if is_strict { COL_ROSE_BORDER } else if sf.is_sealed { COL_SKY } else { COL_EMERALD },
-        );
-
-        let cloud_tag = if is_gallery_indexed_media_path(Path::new(&sf.folder_path)) {
-            " · Photos/Cloud"
-        } else {
-            ""
-        };
-        let sub = if sf.is_sealed {
-            let m_lbl = st.folder_mode_cache.get(&sf.id).copied().unwrap_or("AES-256");
-            format!(
-                "{} · {} files · {} · {m_lbl}{cloud_tag}",
-                compact_path(Path::new(&sf.folder_path), if cloud_tag.is_empty() { 28 } else { 20 }),
-                sf.file_count,
-                fmt_size(sf.total_bytes)
-            )
-        } else {
-            let (is_aes, est_s) = estimate_folder_lock_secs(
-                Path::new(&sf.folder_path),
-                sf.file_count,
-                sf.total_bytes,
-                st.harder_encryption,
-            );
-            let mode_tag = if is_aes {
-                format!("Est ~{} AES", format_eta_compact(est_s.max(1)))
-            } else {
-                "<1s V5 ACL".into()
-            };
-            format!(
-                "{} · {} · {mode_tag}{cloud_tag}",
-                compact_path(Path::new(&sf.folder_path), if cloud_tag.is_empty() { 28 } else { 20 }),
-                fmt_size(sf.total_bytes)
-            )
-        };
-        c.draw_text(st.fonts.f_small, COL_DIM, rect(card.left + 14, card.top + 31, card.right - 14, card.top + 49), &sub, 0, 1, true);
-
-        let bw2 = (card.right - card.left - 34) / 2;
-        if sf.is_sealed {
-            if st.overlay_enabled {
-                let inner_w = card.right - card.left - 24;
-                let gap3 = 8;
-                let bw3 = (inner_w - gap3 * 2) / 3;
-                push_btn(st, c, rect(card.left + 12, card.top + 52, card.left + 12 + bw3, card.top + 82), "Unlock", COL_SKY, COL_SEALED_INK, COL_WHITE, Action::ToggleFolderLock(real_idx));
-                push_btn(st, c, rect(card.left + 12 + bw3 + gap3, card.top + 52, card.left + 12 + 2 * bw3 + gap3, card.top + 82), "Open", COL_EMERALD_FILL_TOP, COL_EMERALD, COL_WHITE, Action::OpenFolderExplorer(real_idx));
-                push_btn(st, c, rect(card.left + 12 + 2 * (bw3 + gap3), card.top + 52, card.right - 12, card.top + 82), "Remove", COL_CARD_TOP, COL_BORDER, COL_ROSE, Action::RemoveProtectedFolder(real_idx));
-            } else {
-                push_btn(st, c, rect(card.left + 12, card.top + 52, card.left + 12 + bw2 + 28, card.top + 82), "Unlock Dir", COL_SKY, COL_SEALED_INK, COL_WHITE, Action::ToggleFolderLock(real_idx));
-                push_btn(st, c, rect(card.left + 22 + bw2 + 28, card.top + 52, card.right - 12, card.top + 82), "Remove", COL_CARD_TOP, COL_BORDER, COL_ROSE, Action::RemoveProtectedFolder(real_idx));
-            }
-        } else {
-            let inner_w = card.right - card.left - 24;
-            let gap3 = 8;
-            let bw3 = (inner_w - gap3 * 2) / 3;
-            push_btn(st, c, rect(card.left + 12, card.top + 52, card.left + 12 + bw3, card.top + 82), "Open Dir", COL_CARD_TOP, COL_EMERALD, COL_EMERALD, Action::OpenFolderExplorer(real_idx));
-            push_btn(st, c, rect(card.left + 12 + bw3 + gap3, card.top + 52, card.left + 12 + 2 * bw3 + gap3, card.top + 82), "Lock Now", COL_EMERALD_FILL_TOP, COL_EMERALD, COL_WHITE, Action::ToggleFolderLock(real_idx));
-            push_btn(st, c, rect(card.left + 12 + 2 * (bw3 + gap3), card.top + 52, card.right - 12, card.top + 82), "Remove", COL_CARD_TOP, COL_BORDER, COL_ROSE, Action::RemoveProtectedFolder(real_idx));
-        }
-        ry += card_h + gap;
-    }
-    if rows.len() > max_cards {
-        let py = rc.bottom - 30;
-        push_btn(st, c, rect(rc.left, py, rc.left + 98, py + 26), "▲ Up", COL_CARD_TOP, COL_BORDER, COL_MUTED, Action::ScrollList(-1));
-        push_btn(st, c, rect(rc.left + 106, py, rc.left + 204, py + 26), "▼ Down", COL_CARD_TOP, COL_BORDER, COL_MUTED, Action::ScrollList(1));
     }
 }
 
