@@ -114,6 +114,7 @@ pub struct ShieldState {
     pub is_admin: bool,
     pub subtab: ShieldSubTab,
     pub phase: ShieldPhase,
+    prev_non_busy_phase: ShieldPhase,
     pub last_warnings: Vec<String>,
     pub strict_ip_block: bool,
     pub strict_browser_policy: bool,
@@ -195,6 +196,11 @@ impl ShieldState {
             } else {
                 ShieldPhase::Open
             },
+            prev_non_busy_phase: if stale_fast {
+                ShieldPhase::NeedsRepair
+            } else {
+                ShieldPhase::Open
+            },
             last_warnings: Vec::new(),
             strict_ip_block,
             strict_browser_policy,
@@ -272,8 +278,25 @@ impl ShieldState {
         }
     }
 
+    pub fn active_rule_counts(&self) -> (usize, usize) {
+        (
+            self.apps.iter().filter(|a| a.enabled).count(),
+            self.sites.iter().filter(|s| s.enabled).count(),
+        )
+    }
+
+    pub fn has_active_rules(&self) -> bool {
+        let (a, s) = self.active_rule_counts();
+        a > 0 || s > 0
+    }
+
+    pub fn is_partial(&self) -> bool {
+        matches!(self.phase, ShieldPhase::Partial { .. })
+    }
+
     pub fn wants_lock(&self) -> bool {
-        !self.is_locked() || self.is_unlocking()
+        !matches!(self.phase, ShieldPhase::Locked)
+            && !(matches!(self.phase, ShieldPhase::Busy { op: Some(ShieldOp::Lock), .. }))
     }
 
     pub fn wants_unlock(&self) -> bool {
@@ -297,6 +320,9 @@ impl ShieldState {
 
     fn begin_bg(&mut self, op: Option<ShieldOp>) {
         let prior_locked = self.is_locked();
+        if !matches!(self.phase, ShieldPhase::Busy { .. }) {
+            self.prev_non_busy_phase = self.phase;
+        }
         self.phase = ShieldPhase::Busy {
             op,
             prior_locked,
@@ -319,12 +345,17 @@ impl ShieldState {
 
     fn finish_bg_restore(&mut self, locked: bool, stale: bool) {
         self.phase = if locked {
-            ShieldPhase::Locked
+            if matches!(self.prev_non_busy_phase, ShieldPhase::Partial { .. }) {
+                self.prev_non_busy_phase
+            } else {
+                ShieldPhase::Locked
+            }
         } else if stale {
             ShieldPhase::NeedsRepair
         } else {
             ShieldPhase::Open
         };
+        self.prev_non_busy_phase = self.phase;
     }
 
     pub fn sync_cfg(&self) {
@@ -511,6 +542,7 @@ impl ShieldState {
             BgShieldOutcome::Unlocked(res) => match res {
                 Ok(msg) => {
                     self.last_warnings.clear();
+                    self.prev_non_busy_phase = ShieldPhase::Open;
                     self.finish_bg_restore(false, has_stale_shield_state_fast());
                     self.status_line = msg.clone();
                     self.status_is_err = false;
@@ -531,6 +563,7 @@ impl ShieldState {
                             failed: warnings.len().min(u8::MAX as usize) as u8,
                         }
                     };
+                    self.prev_non_busy_phase = self.phase;
                     self.pin_mode = None;
                     self.pin_input.zeroize();
                     self.pin_pending_new.zeroize();
@@ -645,7 +678,12 @@ impl ShieldState {
             log_shield_event("LOCK_QUEUED", trigger);
             return Ok(());
         }
-        if self.is_locked() {
+        if matches!(self.phase, ShieldPhase::Locked) {
+            return Ok(());
+        }
+        if !self.has_active_rules() {
+            self.status_line = "No apps or sites selected — pick items in Blocked".into();
+            self.status_is_err = false;
             return Ok(());
         }
         self.sync_cfg();
@@ -1003,7 +1041,7 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
             }
         }
         ShieldAction::ToggleLockState => {
-            if !st.is_locked() {
+            if !st.is_locked() || st.is_partial() {
                 if !st.is_admin {
                     st.sync_cfg();
                     match relaunch_elevated(hwnd, "--gui --shield-autolock") {
@@ -1381,6 +1419,11 @@ pub fn paint_shield_tab(
         c.draw_glass_card(lbtn, 10.0, COL_EMERALD_FILL_TOP, COL_EMERALD, COL_EMERALD, false);
         c.draw_text(fonts.f_bold, COL_WHITE, lbtn, "Turn on", 1, 1, true);
         hits.push((lbtn, ShieldAction::ToggleLockState));
+    } else if is_partial {
+        let rbtn = r(x1 - 134, hy + 3, x1, hy + 41);
+        c.draw_glass_card(rbtn, 10.0, COL_AMBER, COL_AMBER_BORDER, COL_AMBER_BORDER, false);
+        c.draw_text(fonts.f_bold, COL_WHITE, rbtn, "Retry", 1, 1, true);
+        hits.push((rbtn, ShieldAction::ToggleLockState));
     } else {
         let btn_lbl = if locked {
             "Turn off"

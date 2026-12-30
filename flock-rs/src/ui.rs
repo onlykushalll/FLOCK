@@ -379,6 +379,7 @@ struct AppState {
     shield_sync_with_vault: bool,
     pending_sync_shield_lock: bool,
     pending_sync_shield_unlock: bool,
+    pending_lock_all: bool,
     hotkey_modal: bool,
     hotkey_modal_target: HotkeyModalTarget,
     hotkey_draft: HotkeyConfig,
@@ -492,6 +493,7 @@ impl AppState {
             shield_sync_with_vault: shield_sync,
             pending_sync_shield_lock: false,
             pending_sync_shield_unlock: false,
+            pending_lock_all: false,
             hotkey_modal: false,
             hotkey_modal_target: HotkeyModalTarget::Vault,
             hotkey_draft: hk_cfg,
@@ -627,6 +629,7 @@ impl AppState {
         self.job_epoch = self.job_epoch.wrapping_add(1);
         self.pending_sync_shield_lock = false;
         self.pending_sync_shield_unlock = false;
+        self.pending_lock_all = false;
         self.folder_mode_cache.clear();
         if self.hotkey_modal {
             self.hotkey_modal = false;
@@ -2308,9 +2311,43 @@ fn spawn_async_reseal(st: &mut AppState, done_msg: &str) {
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LockPlan {
+    LockAll { include_shield: bool },
+    ShieldOnlyLock,
+    PromptUnlockAll,
+    AlreadyLocked,
+}
+
+fn compute_lock_plan(
+    unlocked_items: usize,
+    locked_items: usize,
+    shield_wants_lock: bool,
+    shield_effectively_locked: bool,
+    shield_has_rules: bool,
+    include_shield_in_scope: bool,
+) -> LockPlan {
+    let need_shield_lock = include_shield_in_scope && shield_has_rules && shield_wants_lock;
+    if unlocked_items > 0 {
+        return LockPlan::LockAll {
+            include_shield: need_shield_lock,
+        };
+    }
+    if need_shield_lock {
+        return LockPlan::ShieldOnlyLock;
+    }
+    if locked_items > 0 || (include_shield_in_scope && shield_effectively_locked) {
+        return LockPlan::PromptUnlockAll;
+    }
+    LockPlan::AlreadyLocked
+}
+
 fn handle_hotkey_toggle(st: &mut AppState) {
     drain_hotkey_messages(st.hwnd);
     if st.busy {
+        st.pending_lock_all = true;
+        st.status_msg = "Lock queued — finishing current task...".into();
+        st.status_is_err = false;
         return;
     }
     let entries = list_guard_dpapi_entries();
@@ -2331,7 +2368,16 @@ fn handle_hotkey_toggle(st: &mut AppState) {
         (ud + uf, ld + lf)
     };
 
-    if unlocked_cnt > 0 {
+    let plan = compute_lock_plan(
+        unlocked_cnt,
+        locked_cnt,
+        st.shield.wants_lock(),
+        st.shield.is_effectively_locked(),
+        st.shield.has_active_rules(),
+        st.shield_sync_with_vault,
+    );
+
+    if matches!(plan, LockPlan::LockAll { .. }) {
         if !st.overlay_enabled {
             let to_close: Vec<GuardEntry> = entries
                 .iter()
@@ -2347,7 +2393,7 @@ fn handle_hotkey_toggle(st: &mut AppState) {
         // waiting 10-15s for folder/file encryption to complete first!
         st.pending_sync_shield_unlock = false;
         st.pending_sync_shield_lock = false;
-        if st.shield_sync_with_vault && st.shield.wants_lock() {
+        if matches!(plan, LockPlan::LockAll { include_shield: true }) {
             if st.shield.start_bg_lock_with_trigger("hotkey_lock_all").is_err() {
                 st.pending_sync_shield_lock = true;
             }
@@ -2436,10 +2482,10 @@ fn handle_hotkey_toggle(st: &mut AppState) {
             push_job(&slot, epoch, outcome);
             unsafe { PostMessageW(hwnd_val as HWND, WM_APP_JOB_DONE, 0, 0) };
         });
-    } else if locked_cnt > 0 {
-        trigger_hud_unlock_prompt(st, locked_cnt, false);
-    } else if st.shield_sync_with_vault {
+    } else if plan == LockPlan::ShieldOnlyLock {
         handle_shield_hotkey_toggle(st);
+    } else if plan == LockPlan::PromptUnlockAll {
+        trigger_hud_unlock_prompt(st, locked_cnt.max(1), locked_cnt == 0);
     } else if !(st.screen == Screen::Unlocked && !is_main_open) {
         st.status_msg = "Protect a directory or file first inside FLOCK".into();
         st.status_is_err = false;
@@ -3623,6 +3669,9 @@ fn handle_action(st: &mut AppState, act: Action) {
         }
         Action::LockAllItems => {
             if st.busy {
+                st.pending_lock_all = true;
+                st.status_msg = "Lock queued — finishing current task...".into();
+                st.status_is_err = false;
                 return;
             }
             if let Some(mut sess) = st.session.take() {
@@ -3642,11 +3691,16 @@ fn handle_action(st: &mut AppState, act: Action) {
                         .collect();
                     spawn_close_explorer_windows(to_close);
                 }
-                // Engage OS Shield IN PARALLEL immediately (no 10-15s delay behind file encryption).
+                // Top `Lock everything` ALWAYS includes Shield (when rules are configured),
+                // even if `shield_sync_with_vault` is OFF.
                 st.pending_sync_shield_unlock = false;
                 st.pending_sync_shield_lock = false;
-                if st.shield_sync_with_vault && st.shield.wants_lock() {
-                    if st.shield.start_bg_lock_with_trigger("ui_lock_all").is_err() {
+                let include_shield = st.shield.has_active_rules() && st.shield.wants_lock();
+                let mut shield_note = "";
+                if include_shield {
+                    if !st.shield.is_admin {
+                        shield_note = " (blocking needs admin)";
+                    } else if st.shield.start_bg_lock_with_trigger("ui_lock_all").is_err() {
                         st.pending_sync_shield_lock = true;
                     }
                 }
@@ -3655,10 +3709,10 @@ fn handle_action(st: &mut AppState, act: Action) {
                 st.ever_seen_open_tab = false;
                 let (eb, ef, hd) = estimate_session_workload(&sess, true);
                 st.prog.begin_prep_smart(2, ef.max(1), eb, hd, false);
-                st.status_msg = if st.shield_sync_with_vault {
-                    "Locking dirs, files & Shield...".into()
+                st.status_msg = if include_shield && st.shield.is_admin {
+                    "Locking folders, files & blocking...".into()
                 } else {
-                    "Locking all directories & files...".into()
+                    format!("Locking all folders & files...{shield_note}")
                 };
                 st.status_is_err = false;
                 if let Some(ref hud) = st.hud {
@@ -3780,32 +3834,58 @@ fn handle_action(st: &mut AppState, act: Action) {
         Action::LockEverything => {
             st.confirm_unlock_dirs = false;
             st.confirm_unlock_files = false;
-            let (du, _dl) = folder_lock_counts(st);
-            let (fu, _fl) = file_lock_counts(st);
-            if du + fu > 0 {
-                handle_action(st, Action::LockAllItems);
-            } else if st.shield.wants_lock() {
-                if !st.shield.is_admin {
-                    st.tab = Tab::Shield;
-                    st.status_msg = "Windows will ask for admin once to block apps and sites.".into();
-                    st.status_is_err = false;
-                    let owner = st.owner_hwnd();
-                    let _ = handle_shield_action(&mut st.shield, owner, ShieldAction::ToggleLockState);
-                } else {
-                    match st.shield.start_bg_lock_with_trigger("top_lock_everything") {
-                        Ok(()) => {
-                            st.status_msg = "Turning on app & site blocking...".into();
-                            st.status_is_err = false;
-                        }
-                        Err(e) => {
-                            st.status_msg = e;
-                            st.status_is_err = true;
+            if st.busy {
+                st.pending_lock_all = true;
+                st.status_msg = "Lock queued — finishing current task...".into();
+                st.status_is_err = false;
+                return;
+            }
+            let (du, dl) = folder_lock_counts(st);
+            let (fu, fl) = file_lock_counts(st);
+            let plan = compute_lock_plan(
+                du + fu,
+                dl + fl,
+                st.shield.wants_lock(),
+                st.shield.is_effectively_locked(),
+                st.shield.has_active_rules(),
+                true,
+            );
+            match plan {
+                LockPlan::LockAll { .. } => {
+                    handle_action(st, Action::LockAllItems);
+                }
+                LockPlan::ShieldOnlyLock => {
+                    if !st.shield.is_admin {
+                        st.tab = Tab::Shield;
+                        st.status_msg = "Windows will ask for admin once to block apps and sites.".into();
+                        st.status_is_err = false;
+                        let owner = st.owner_hwnd();
+                        let _ = handle_shield_action(&mut st.shield, owner, ShieldAction::ToggleLockState);
+                    } else {
+                        match st.shield.start_bg_lock_with_trigger("top_lock_everything") {
+                            Ok(()) => {
+                                st.status_msg = if st.shield.has_active_rules() {
+                                    "Turning on app & site blocking...".into()
+                                } else {
+                                    st.shield.status_line.clone()
+                                };
+                                st.status_is_err = false;
+                            }
+                            Err(e) => {
+                                st.status_msg = e;
+                                st.status_is_err = true;
+                            }
                         }
                     }
                 }
-            } else {
-                st.status_msg = "Everything is already locked.".into();
-                st.status_is_err = false;
+                LockPlan::PromptUnlockAll | LockPlan::AlreadyLocked => {
+                    st.status_msg = if st.shield.has_active_rules() {
+                        "Everything is already locked.".into()
+                    } else {
+                        "Folders locked · no apps/sites selected in Blocked".into()
+                    };
+                    st.status_is_err = false;
+                }
             }
         }
         Action::RequestUnlockAllDirs => {
@@ -3833,10 +3913,18 @@ fn handle_action(st: &mut AppState, act: Action) {
         Action::FixShieldRepair => {
             st.confirm_unlock_dirs = false;
             st.confirm_unlock_files = false;
-            let owner = st.owner_hwnd();
-            let _ = handle_shield_action(&mut st.shield, owner, ShieldAction::ForceCleanup);
-            st.status_msg = st.shield.status_line.clone();
-            st.status_is_err = st.shield.status_is_err;
+            // In Partial state, Retry re-applies blocking instead of silently disarming everything!
+            if st.shield.is_partial() {
+                let owner = st.owner_hwnd();
+                let _ = handle_shield_action(&mut st.shield, owner, ShieldAction::ToggleLockState);
+                st.status_msg = st.shield.status_line.clone();
+                st.status_is_err = st.shield.status_is_err;
+            } else {
+                let owner = st.owner_hwnd();
+                let _ = handle_shield_action(&mut st.shield, owner, ShieldAction::ForceCleanup);
+                st.status_msg = st.shield.status_line.clone();
+                st.status_is_err = st.shield.status_is_err;
+            }
         }
         Action::ForceCleanupShield => {
             st.confirm_unlock_dirs = false;
@@ -4581,6 +4669,10 @@ fn finish_background_job(st: &mut AppState, epoch: u64, outcome: JobOutcome) {
             }
         }
     }
+    if !st.busy && st.pending_lock_all {
+        st.pending_lock_all = false;
+        handle_hotkey_toggle(st);
+    }
 }
 
 // ============================================================================
@@ -4845,11 +4937,14 @@ fn paint_unlocked(st: &mut AppState, c: &Canvas, w: i32, h: i32) {
         let sh_partial = matches!(st.shield.phase, crate::shield_ui::ShieldPhase::Partial { .. });
         let sh_repair = st.shield.needs_repair();
         let is_busy = st.busy || st.shield.is_busy();
-        let any_open = du + fu > 0 || !sh_locked;
+        let sh_has_rules = st.shield.has_active_rules();
+        let any_open = du + fu > 0 || (sh_has_rules && (!sh_locked || sh_partial));
         let any_locked = dl + fl > 0 || sh_locked;
 
-        let (pill, p_fg, p_bg, brd) = if sh_repair || sh_partial {
+        let (pill, p_fg, p_bg, brd) = if sh_repair {
             ("Needs repair", COL_AMBER, COL_AMBER_GLOW, COL_AMBER_BORDER)
+        } else if sh_partial {
+            ("Partly blocking", COL_AMBER, COL_AMBER_GLOW, COL_AMBER_BORDER)
         } else if is_busy {
             ("Working…", COL_AMBER, COL_AMBER_GLOW, COL_AMBER_BORDER)
         } else if any_locked && !any_open {
@@ -4860,7 +4955,7 @@ fn paint_unlocked(st: &mut AppState, c: &Canvas, w: i32, h: i32) {
             ("Unlocked", COL_EMERALD, COL_EMERALD_GLOW, COL_EMERALD)
         };
         c.draw_glass_card(sb, 12.0, COL_CARD_TOP, COL_CARD_BOT, brd, false);
-        c.draw_pill_badge(rect(sb.left + 8, sb.top + 6, sb.left + 104, sb.top + 26), st.fonts.f_small, pill, p_fg, p_bg, p_fg);
+        c.draw_pill_badge(rect(sb.left + 8, sb.top + 6, sb.left + 114, sb.top + 26), st.fonts.f_small, pill, p_fg, p_bg, p_fg);
 
         let auto_lbl = if st.auto_relock_explorer {
             let lim = st.session.as_ref().map(|s| s.autolock_secs).unwrap_or(DEFAULT_AUTOLOCK_SECS);
@@ -4871,7 +4966,7 @@ fn paint_unlocked(st: &mut AppState, c: &Canvas, w: i32, h: i32) {
         c.draw_text(
             st.fonts.f_small,
             COL_DIM,
-            rect(sb.left + 110, sb.top + 6, sb.right - 156, sb.top + 26),
+            rect(sb.left + 120, sb.top + 6, sb.right - 156, sb.top + 26),
             &auto_lbl,
             0,
             1,
@@ -4887,26 +4982,50 @@ fn paint_unlocked(st: &mut AppState, c: &Canvas, w: i32, h: i32) {
         } else if sh_repair {
             "Leftover blocking settings — click Fix".into()
         } else if sh_partial {
-            st.shield.last_warnings.first().cloned().unwrap_or_else(|| "One blocking layer had a warning".into())
+            if dl + fl > 0 && du + fu == 0 {
+                "Folders locked · some sites still open".into()
+            } else {
+                st.shield.last_warnings.first().cloned().unwrap_or_else(|| "One blocking layer had a warning".into())
+            }
+        } else if dl + fl > 0 && du + fu == 0 && !sh_locked && sh_has_rules {
+            if !st.shield.is_admin {
+                "Folders locked · blocking needs admin".into()
+            } else {
+                "Folders locked · blocking still open".into()
+            }
         } else {
             let item_txt = if du + dl + fu + fl == 0 {
                 "No folders/files yet".to_string()
             } else {
                 format!("{} open · {} locked", du + fu, dl + fl)
             };
-            let blk_txt = if sh_locked { "blocking on" } else { "blocking off" };
+            let blk_txt = if !sh_has_rules {
+                "no apps/sites set"
+            } else if sh_locked {
+                "blocking on"
+            } else {
+                "blocking off"
+            };
             format!("{item_txt} · {blk_txt}")
         };
-        let s_col = if st.status_is_err { COL_ROSE } else { COL_MUTED };
+        let s_col = if st.status_is_err || (dl + fl > 0 && du + fu == 0 && !sh_locked && sh_has_rules) || sh_partial {
+            COL_ROSE
+        } else {
+            COL_MUTED
+        };
         c.draw_text(st.fonts.f_small, s_col, rect(sb.left + 10, sb.top + 27, sb.right - 156, sb.bottom - 5), &summary_line, 0, 1, true);
 
-        if sh_repair || sh_partial {
-            push_btn(st, c, rect(sb.right - 148, sb.top + 8, sb.right - 8, sb.bottom - 8), "Fix", COL_AMBER, COL_AMBER_BORDER, COL_WHITE, Action::FixShieldRepair);
-        } else if is_busy {
+        if is_busy {
             let bar_rc = rect(sb.right - 148, sb.top + 22, sb.right - 10, sb.top + 28);
             let live = st.prog.live_status();
             let el_ms = st.busy_started.map(|t| t.elapsed().as_millis().min(u32::MAX as u128) as u32).unwrap_or(0);
             c.draw_progress_bar(bar_rc, 3.0, st.busy_disp_frac.max(live.frac).clamp(0.05, 1.0), el_ms, COL_SKY, COL_EMERALD_FILL_TOP, COL_EMERALD);
+        } else if du + fu > 0 {
+            push_btn(st, c, rect(sb.right - 148, sb.top + 8, sb.right - 8, sb.bottom - 8), "Lock everything", COL_EMERALD_FILL_TOP, COL_EMERALD, COL_WHITE, Action::LockEverything);
+        } else if sh_partial {
+            push_btn(st, c, rect(sb.right - 148, sb.top + 8, sb.right - 8, sb.bottom - 8), "Retry", COL_AMBER, COL_AMBER_BORDER, COL_WHITE, Action::FixShieldRepair);
+        } else if sh_repair {
+            push_btn(st, c, rect(sb.right - 148, sb.top + 8, sb.right - 8, sb.bottom - 8), "Fix", COL_AMBER, COL_AMBER_BORDER, COL_WHITE, Action::FixShieldRepair);
         } else if any_open {
             push_btn(st, c, rect(sb.right - 148, sb.top + 8, sb.right - 8, sb.bottom - 8), "Lock everything", COL_EMERALD_FILL_TOP, COL_EMERALD, COL_WHITE, Action::LockEverything);
         } else {
@@ -7106,5 +7225,51 @@ mod tests {
         assert_eq!(prev_fp, after_fp);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_plan_covers_all_sync_and_partial_states() {
+        // Open folders + open Shield with rules -> lock both when Shield is in scope
+        assert_eq!(
+            compute_lock_plan(2, 0, true, false, true, true),
+            LockPlan::LockAll { include_shield: true }
+        );
+        // Locked folders + open Shield -> panic key MUST lock Shield, NEVER open unlock prompt!
+        assert_eq!(
+            compute_lock_plan(0, 2, true, false, true, true),
+            LockPlan::ShieldOnlyLock
+        );
+        // Locked folders + Partial Shield (wants_lock = true) -> retry Shield lock!
+        assert_eq!(
+            compute_lock_plan(0, 2, true, true, true, true),
+            LockPlan::ShieldOnlyLock
+        );
+        // Everything locked -> prompt unlock
+        assert_eq!(
+            compute_lock_plan(0, 2, false, true, true, true),
+            LockPlan::PromptUnlockAll
+        );
+        // Zero Shield rules configured -> never fail trying to lock empty Shield
+        assert_eq!(
+            compute_lock_plan(1, 0, true, false, false, true),
+            LockPlan::LockAll { include_shield: false }
+        );
+        assert_eq!(
+            compute_lock_plan(0, 1, true, false, false, true),
+            LockPlan::PromptUnlockAll
+        );
+        assert_eq!(
+            compute_lock_plan(0, 0, true, false, false, true),
+            LockPlan::AlreadyLocked
+        );
+        // Sync off (hotkey passes include_shield_in_scope=false; top button passes true)
+        assert_eq!(
+            compute_lock_plan(1, 0, true, false, true, false),
+            LockPlan::LockAll { include_shield: false }
+        );
+        assert_eq!(
+            compute_lock_plan(0, 1, true, false, true, false),
+            LockPlan::PromptUnlockAll
+        );
     }
 }
