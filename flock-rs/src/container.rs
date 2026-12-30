@@ -480,6 +480,27 @@ pub fn unlock_container(
     argon_kib: u32,
     record_failures: bool,
 ) -> Result<UnlockOutcome, String> {
+    unlock_container_inner(path, password, argon_kib, record_failures, true)
+}
+
+/// Strictly read-only vault unlock (used by standalone recovery/verification tooling):
+/// evaluates both slots identically in constant time but NEVER mutates `path` on disk
+/// (no failure log writes, no audit ring drain save, no noise appends).
+pub fn unlock_container_readonly(
+    path: &Path,
+    password: &[u8],
+    argon_kib: u32,
+) -> Result<UnlockOutcome, String> {
+    unlock_container_inner(path, password, argon_kib, false, false)
+}
+
+fn unlock_container_inner(
+    path: &Path,
+    password: &[u8],
+    argon_kib: u32,
+    record_failures: bool,
+    allow_writes: bool,
+) -> Result<UnlockOutcome, String> {
     let raw = std::fs::read(path).map_err(|e| format!("open container: {e}"))?;
     let slot_plain_size = slot_plain_from_file_len(raw.len())?;
     let slot_total = slot_plain_size + 28;
@@ -505,7 +526,7 @@ pub fn unlock_container(
         (Ok(p0), _) => (0usize, p0, slot1.to_vec()),
         (Err(_), Ok(p1)) => (1usize, p1, slot0.to_vec()),
         (Err(_), Err(_)) => {
-            if record_failures {
+            if allow_writes && record_failures {
                 let pubkey = mask_audit_pubkey(&masked_audit_pub, &salt);
                 let _ = append_audit_event_in_place(path, slot_total, &pubkey, &salt, "auth-fail", "wrong password");
             }
@@ -535,12 +556,14 @@ pub fn unlock_container(
                     let drop_n = parsed.audit_log.len() - 250;
                     parsed.audit_log.drain(0..drop_n);
                 }
-                let _ = parsed.save_container();
-            } else if record_failures {
+                if allow_writes {
+                    let _ = parsed.save_container();
+                }
+            } else if allow_writes && record_failures {
                 let _ = append_noise_in_place(path, slot_total);
             }
         }
-    } else if record_failures {
+    } else if allow_writes && record_failures {
         // Decoy session updates ring identically without revealing itself.
         let pubkey = mask_audit_pubkey(&masked_audit_pub, &salt);
         let _ = append_audit_event_in_place(path, slot_total, &pubkey, &salt, "decoy-open", "decoy gate opened");

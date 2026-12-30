@@ -25,7 +25,7 @@ fn main() {
             .status();
         if let Ok(s) = status {
             if s.success() && res_path.exists() {
-                println!("cargo:rustc-link-arg={}", res_path.display());
+                println!("cargo:rustc-link-arg-bin=flock={}", res_path.display());
             }
         }
     }
@@ -55,7 +55,12 @@ fn write_split_pepper(out_dir: &Path) {
         0x8d, 0x1e, 0xa3, 0x69, 0x0c, 0xd4, 0x71, 0x95,
         0x3b, 0xe0, 0x58, 0x2a, 0xc7, 0x64, 0x11, 0xf9,
     ];
-    let pepper = parse_hex_32(env::var("FLOCK_PEPPER_HEX").ok().as_deref()).unwrap_or(default_pepper);
+    let pepper = match env::var("FLOCK_PEPPER_HEX") {
+        Ok(raw) if !raw.trim().is_empty() => parse_hex_32(Some(&raw)).unwrap_or_else(|| {
+            panic!("FLOCK_PEPPER_HEX must be exactly 64 hex characters (32 bytes)")
+        }),
+        _ => default_pepper,
+    };
 
     // Deterministic build-time mask derived from timestamp/pid without pulling extra crates.
     let seed = std::time::SystemTime::now()
