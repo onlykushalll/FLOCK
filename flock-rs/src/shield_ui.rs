@@ -81,6 +81,27 @@ struct WatchCfg {
     sites: Vec<SiteRuleDisplay>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShieldOp {
+    Lock,
+    Unlock,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShieldPhase {
+    Open,
+    Busy {
+        op: Option<ShieldOp>,
+        prior_locked: bool,
+        queued: Option<ShieldOp>,
+    },
+    Locked,
+    Partial {
+        failed: u8,
+    },
+    NeedsRepair,
+}
+
 pub enum BgShieldOutcome {
     Reloaded(Result<String, String>),
     Scanned(String),
@@ -92,7 +113,7 @@ pub enum BgShieldOutcome {
 pub struct ShieldState {
     pub is_admin: bool,
     pub subtab: ShieldSubTab,
-    pub shield_locked: bool,
+    pub phase: ShieldPhase,
     pub strict_ip_block: bool,
     pub strict_browser_policy: bool,
     pub apps: Vec<AppRuleDisplay>,
@@ -108,10 +129,6 @@ pub struct ShieldState {
     pin_pending_new: String,
     pin_fail_count: u32,
     pin_lockout_until: Option<Instant>,
-    pub stale_state_cached: bool,
-    pub bg_busy: bool,
-    pub bg_op_is_lock: Option<bool>,
-    pending_shield_op: Option<bool>,
     bg_result: Arc<Mutex<Option<BgShieldOutcome>>>,
     pub domain_salt: [u8; 32],
     pub last_scan_summary: String,
@@ -180,7 +197,11 @@ impl ShieldState {
         Self {
             is_admin,
             subtab: ShieldSubTab::Apps,
-            shield_locked: false,
+            phase: if stale_fast {
+                ShieldPhase::NeedsRepair
+            } else {
+                ShieldPhase::Open
+            },
             strict_ip_block,
             strict_browser_policy,
             apps,
@@ -196,10 +217,6 @@ impl ShieldState {
             pin_pending_new: String::new(),
             pin_fail_count: 0,
             pin_lockout_until: None,
-            stale_state_cached: stale_fast,
-            bg_busy: false,
-            bg_op_is_lock: None,
-            pending_shield_op: None,
             bg_result: Arc::new(Mutex::new(None)),
             domain_salt,
             last_scan_summary: "Click 'Scan Tabs' to inspect open browser windows.".into(),
@@ -213,6 +230,109 @@ impl ShieldState {
         }
     }
 
+    pub fn is_locked(&self) -> bool {
+        matches!(
+            self.phase,
+            ShieldPhase::Locked
+                | ShieldPhase::Partial { .. }
+                | ShieldPhase::Busy {
+                    prior_locked: true,
+                    ..
+                }
+        )
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(self.phase, ShieldPhase::Busy { .. })
+    }
+
+    pub fn busy_op(&self) -> Option<ShieldOp> {
+        match self.phase {
+            ShieldPhase::Busy { op, .. } => op,
+            _ => None,
+        }
+    }
+
+    pub fn is_locking(&self) -> bool {
+        self.busy_op() == Some(ShieldOp::Lock)
+    }
+
+    pub fn is_unlocking(&self) -> bool {
+        self.busy_op() == Some(ShieldOp::Unlock)
+    }
+
+    pub fn needs_repair(&self) -> bool {
+        matches!(self.phase, ShieldPhase::NeedsRepair)
+    }
+
+    pub fn is_effectively_locked(&self) -> bool {
+        match self.phase {
+            ShieldPhase::Busy { op: Some(op), .. } => op == ShieldOp::Lock,
+            ShieldPhase::Busy {
+                op: None,
+                prior_locked,
+                ..
+            } => prior_locked,
+            ShieldPhase::Locked | ShieldPhase::Partial { .. } => true,
+            ShieldPhase::Open | ShieldPhase::NeedsRepair => false,
+        }
+    }
+
+    pub fn wants_lock(&self) -> bool {
+        !self.is_locked() || self.is_unlocking()
+    }
+
+    pub fn wants_unlock(&self) -> bool {
+        self.is_locked() || self.is_locking()
+    }
+
+    pub fn queued_op(&self) -> Option<ShieldOp> {
+        match self.phase {
+            ShieldPhase::Busy { queued, .. } => queued,
+            _ => None,
+        }
+    }
+
+    pub fn set_stale_hint(&mut self, stale: bool) {
+        match self.phase {
+            ShieldPhase::Open if stale => self.phase = ShieldPhase::NeedsRepair,
+            ShieldPhase::NeedsRepair if !stale => self.phase = ShieldPhase::Open,
+            _ => {}
+        }
+    }
+
+    fn begin_bg(&mut self, op: Option<ShieldOp>) {
+        let prior_locked = self.is_locked();
+        self.phase = ShieldPhase::Busy {
+            op,
+            prior_locked,
+            queued: None,
+        };
+    }
+
+    fn queue_op(&mut self, want: ShieldOp) {
+        if let ShieldPhase::Busy {
+            op, prior_locked, ..
+        } = self.phase
+        {
+            self.phase = ShieldPhase::Busy {
+                op,
+                prior_locked,
+                queued: Some(want),
+            };
+        }
+    }
+
+    fn finish_bg_restore(&mut self, locked: bool, stale: bool) {
+        self.phase = if locked {
+            ShieldPhase::Locked
+        } else if stale {
+            ShieldPhase::NeedsRepair
+        } else {
+            ShieldPhase::Open
+        };
+    }
+
     pub fn sync_cfg(&self) {
         if let Ok(mut g) = self.watch_cfg.lock() {
             g.apps = self.apps.clone();
@@ -224,7 +344,7 @@ impl ShieldState {
             self.strict_ip_block,
             self.strict_browser_policy,
         );
-        if self.shield_locked {
+        if self.is_locked() {
             if let Some(ref px) = self.proxy {
                 let active: Vec<SiteRuleDisplay> =
                     self.sites.iter().filter(|s| s.enabled).cloned().collect();
@@ -322,11 +442,11 @@ impl ShieldState {
         self.stop_watchdog();
         if !self.skip_cleanup_on_exit
             && self.is_admin
-            && (self.shield_locked || has_active_wfp_session() || has_pending_recovery())
+            && (self.is_locked() || has_active_wfp_session() || has_pending_recovery())
         {
             log_shield_event("EXIT_RELEASE", "releasing Shield on process exit");
             let _ = release_live_lock(self.proxy.as_deref());
-            self.shield_locked = false;
+            self.phase = ShieldPhase::Open;
         }
     }
 
@@ -335,8 +455,9 @@ impl ShieldState {
     pub fn poll_bg_result(&mut self) -> Option<BgShieldOutcome> {
         let taken = self.bg_result.lock().ok().and_then(|mut g| g.take());
         let outcome = taken?;
-        self.bg_busy = false;
-        self.bg_op_is_lock = None;
+        let was_locked = self.is_locked();
+        let queued = self.queued_op();
+        self.finish_bg_restore(was_locked, has_stale_shield_state_fast());
         match &outcome {
             BgShieldOutcome::Reloaded(res) => match res {
                 Ok(msg) => {
@@ -354,7 +475,7 @@ impl ShieldState {
                 self.status_is_err = false;
             }
             BgShieldOutcome::AppsDetected(found) => {
-                if self.shield_locked {
+                if was_locked {
                     self.status_line = format!("{} running process(es)", self.running_names.len());
                     self.status_is_err = false;
                 } else {
@@ -395,44 +516,44 @@ impl ShieldState {
             }
             BgShieldOutcome::Unlocked(res) => match res {
                 Ok(msg) => {
-                    self.shield_locked = false;
-                    self.stale_state_cached = has_stale_shield_state_fast();
+                    self.finish_bg_restore(false, has_stale_shield_state_fast());
                     self.status_line = msg.clone();
                     self.status_is_err = false;
                 }
                 Err(e) => {
-                    self.stale_state_cached = has_stale_shield_state_fast();
+                    self.finish_bg_restore(was_locked, has_stale_shield_state_fast());
                     self.status_line = e.clone();
                     self.status_is_err = true;
                 }
             },
             BgShieldOutcome::Locked(res) => match res {
                 Ok(msg) => {
-                    self.shield_locked = true;
+                    self.phase = ShieldPhase::Locked;
                     self.pin_mode = None;
                     self.pin_input.zeroize();
                     self.pin_pending_new.zeroize();
-                    self.stale_state_cached = true;
-                    if self.pending_shield_op != Some(false) {
+                    if queued != Some(ShieldOp::Unlock) {
                         self.start_watchdog();
                     }
                     self.status_line = msg.clone();
                     self.status_is_err = false;
                 }
                 Err(e) => {
-                    self.shield_locked = false;
-                    self.stale_state_cached = has_stale_shield_state_fast();
+                    self.finish_bg_restore(false, has_stale_shield_state_fast());
                     self.status_line = format!("Shield lock rolled back: {e}");
                     self.status_is_err = true;
                 }
             },
         }
         self.refresh_running();
-        if let Some(want_lock) = self.pending_shield_op.take() {
-            if want_lock {
-                let _ = self.start_bg_lock_with_trigger("queued");
-            } else {
-                let _ = self.start_bg_unlock_with_trigger("queued");
+        if let Some(want) = queued {
+            match want {
+                ShieldOp::Lock => {
+                    let _ = self.start_bg_lock_with_trigger("queued");
+                }
+                ShieldOp::Unlock => {
+                    let _ = self.start_bg_unlock_with_trigger("queued");
+                }
             }
         }
         Some(outcome)
@@ -449,16 +570,15 @@ impl ShieldState {
         if !self.is_admin {
             return Err("Admin elevation required to unlock OS Shield".into());
         }
-        if self.bg_busy {
-            self.pending_shield_op = Some(false);
+        if self.is_busy() {
+            self.queue_op(ShieldOp::Unlock);
             self.status_line = "Unlock queued (finishing current Shield task)...".into();
             self.status_is_err = false;
             log_shield_event("UNLOCK_QUEUED", trigger);
             return Ok(());
         }
-        self.pending_shield_op = None;
-        if !self.shield_locked && !has_stale_shield_state_fast() {
-            self.stale_state_cached = false;
+        if !self.is_locked() && !has_stale_shield_state_fast() {
+            self.set_stale_hint(false);
             return Ok(());
         }
         log_shield_event("UNLOCK_TRIGGER", trigger);
@@ -469,8 +589,7 @@ impl ShieldState {
         let old_stop = self.watch_stop.take();
         let old_done = self.watch_done.take();
         let old_thread = self.watch_thread.take();
-        self.bg_busy = true;
-        self.bg_op_is_lock = Some(false);
+        self.begin_bg(Some(ShieldOp::Unlock));
         self.status_line = "Unblocking Shield & reverting OS locks...".into();
         self.status_is_err = false;
         let slot = self.bg_result.clone();
@@ -516,15 +635,14 @@ impl ShieldState {
             self.status_is_err = true;
             return Err("Shield needs Admin elevation (run Install-Flock-AutoNoUAC.ps1)".into());
         }
-        if self.bg_busy {
-            self.pending_shield_op = Some(true);
+        if self.is_busy() {
+            self.queue_op(ShieldOp::Lock);
             self.status_line = "Lock queued (finishing current Shield task)...".into();
             self.status_is_err = false;
             log_shield_event("LOCK_QUEUED", trigger);
             return Ok(());
         }
-        self.pending_shield_op = None;
-        if self.shield_locked {
+        if self.is_locked() {
             return Ok(());
         }
         self.sync_cfg();
@@ -546,8 +664,7 @@ impl ShieldState {
         let strict_ip = self.strict_ip_block;
         let strict_pol = self.strict_browser_policy;
         let slot = self.bg_result.clone();
-        self.bg_busy = true;
-        self.bg_op_is_lock = Some(true);
+        self.begin_bg(Some(ShieldOp::Lock));
         self.status_line = "Engaging live Shield locks...".into();
         self.status_is_err = false;
         thread::spawn(move || {
@@ -598,7 +715,7 @@ impl ShieldState {
             .into_iter()
             .map(|p| p.exe_name.to_ascii_lowercase())
             .collect();
-        self.stale_state_cached = has_stale_shield_state_fast();
+        self.set_stale_hint(has_stale_shield_state_fast());
     }
 }
 
@@ -796,7 +913,7 @@ fn submit_shield_pin(st: &mut ShieldState) {
 }
 
 fn submit_add_site(st: &mut ShieldState) {
-    if st.shield_locked {
+    if st.is_locked() {
         st.status_line = "Unlock Shield before adding sites".into();
         st.status_is_err = true;
         return;
@@ -881,7 +998,7 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
             }
         }
         ShieldAction::ToggleLockState => {
-            if !st.shield_locked {
+            if !st.is_locked() {
                 if !st.is_admin {
                     st.sync_cfg();
                     match relaunch_elevated(hwnd, "--gui --shield-autolock") {
@@ -912,7 +1029,7 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
             st.refresh_running();
         }
         ShieldAction::ToggleApp(idx) => {
-            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) {
+            if st.is_locked() || st.is_locking() {
                 st.status_line = "Unlock Shield first before editing apps".into();
                 st.status_is_err = true;
                 return false;
@@ -923,7 +1040,7 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
             st.sync_cfg();
         }
         ShieldAction::ToggleSite(idx) => {
-            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) {
+            if st.is_locked() || st.is_locking() {
                 st.status_line = "Unlock Shield first before editing sites".into();
                 st.status_is_err = true;
                 return false;
@@ -934,7 +1051,7 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
             st.sync_cfg();
         }
         ShieldAction::RemoveApp(idx) => {
-            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) || has_pending_recovery() {
+            if st.is_locked() || st.is_locking() || has_pending_recovery() {
                 st.status_line = "Unblock / unlock Shield before removing apps".into();
                 st.status_is_err = true;
                 return false;
@@ -951,7 +1068,7 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
             }
         }
         ShieldAction::RemoveSite(idx) => {
-            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) || has_pending_recovery() {
+            if st.is_locked() || st.is_locking() || has_pending_recovery() {
                 st.status_line = "Unblock / unlock Shield before removing sites".into();
                 st.status_is_err = true;
                 return false;
@@ -966,12 +1083,12 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
         }
         ShieldAction::RefreshApps => {
             st.refresh_running();
-            if st.shield_locked || st.bg_busy {
+            if st.is_locked() || st.is_busy() {
                 st.status_line = format!("Refreshed · {} running process(es)", st.running_names.len());
                 st.status_is_err = false;
                 return false;
             }
-            st.bg_busy = true;
+            st.begin_bg(None);
             st.status_line = format!("Detecting installed apps · {} running...", st.running_names.len());
             st.status_is_err = false;
             let existing = st.apps.clone();
@@ -985,7 +1102,7 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
             });
         }
         ShieldAction::AddAppExe => {
-            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) {
+            if st.is_locked() || st.is_locking() {
                 st.status_line = "Unlock Shield before adding apps".into();
                 st.status_is_err = true;
                 return false;
@@ -1019,7 +1136,7 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
             }
         }
         ShieldAction::ToggleAddSiteInput => {
-            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) {
+            if st.is_locked() || st.is_locking() {
                 st.status_line = "Unlock Shield before adding sites".into();
                 st.status_is_err = true;
                 return false;
@@ -1029,14 +1146,13 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
         }
         ShieldAction::SubmitAddSite => submit_add_site(st),
         ShieldAction::ScanBrowsers => {
-            if st.bg_busy {
+            if st.is_busy() {
                 return false;
             }
             let active: Vec<SiteRuleDisplay> = st.sites.iter().filter(|s| s.enabled).cloned().collect();
             let salt = st.domain_salt;
             let slot = st.bg_result.clone();
-            st.bg_busy = true;
-            st.bg_op_is_lock = None;
+            st.begin_bg(None);
             st.status_line = "Scanning open browser windows...".into();
             st.status_is_err = false;
             thread::spawn(move || {
@@ -1058,7 +1174,7 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
             });
         }
         ShieldAction::ToggleStrictIpBlock => {
-            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) {
+            if st.is_locked() || st.is_locking() {
                 st.status_line = "Unlock Shield before changing CDN IP Block".into();
                 st.status_is_err = true;
                 return false;
@@ -1073,7 +1189,7 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
             st.status_is_err = false;
         }
         ShieldAction::ToggleStrictBrowserPolicy => {
-            if st.shield_locked || (st.bg_busy && st.bg_op_is_lock == Some(true)) {
+            if st.is_locked() || st.is_locking() {
                 st.status_line = "Unlock Shield before changing Policy Lock".into();
                 st.status_is_err = true;
                 return false;
@@ -1105,16 +1221,15 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
         }
         ShieldAction::SubmitPinPrompt => submit_shield_pin(st),
         ShieldAction::ReloadBrowsers => {
-            if st.shield_locked {
+            if st.is_locked() {
                 st.status_line = "Unlock Shield first before reloading browsers".into();
                 st.status_is_err = true;
                 return false;
             }
-            if st.bg_busy {
+            if st.is_busy() {
                 return false;
             }
-            st.bg_busy = true;
-            st.bg_op_is_lock = None;
+            st.begin_bg(None);
             st.status_line = "Reloading browsers & clearing policy cache...".into();
             st.status_is_err = false;
             let slot = st.bg_result.clone();
@@ -1126,7 +1241,7 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
             });
         }
         ShieldAction::ForceCleanup => {
-            if st.shield_locked && has_shield_pin() {
+            if st.is_locked() && has_shield_pin() {
                 st.subtab = ShieldSubTab::Safety;
                 st.pin_mode = Some(ShieldPinMode::VerifyUnlock);
                 st.pin_input.zeroize();
@@ -1172,13 +1287,15 @@ pub fn paint_shield_tab(
 
     // Header bar with live lock toggle
     let hy = rc.top + 10;
-    let (badge, b_fg, b_bg) = if st.bg_busy && st.bg_op_is_lock == Some(true) {
+    let locked = st.is_locked();
+    let stale = st.needs_repair();
+    let (badge, b_fg, b_bg) = if st.is_locking() {
         ("LOCKING...", COL_AMBER, COL_AMBER_GLOW)
-    } else if st.bg_busy && st.bg_op_is_lock == Some(false) {
+    } else if st.is_unlocking() {
         ("UNLOCKING...", COL_SKY, COL_SEALED_GLOW)
-    } else if st.shield_locked {
+    } else if locked {
         ("LIVE LOCKED", COL_ROSE, COL_ROSE_GLOW)
-    } else if st.stale_state_cached {
+    } else if stale {
         ("STALE LOCKS", COL_AMBER, COL_AMBER_BORDER)
     } else if st.is_admin && is_installed_protected() {
         ("ADMIN NO-UAC", COL_EMERALD, COL_EMERALD_GLOW)
@@ -1190,8 +1307,8 @@ pub fn paint_shield_tab(
     c.draw_text(fonts.f_bold, COL_TEXT, r(x0 + 2, hy, x0 + 132, hy + 24), "SHIELD GUARD", 0, 1, true);
     c.draw_pill_badge(r(x0 + 2, hy + 24, x0 + 114, hy + 42), fonts.f_small, badge, b_fg, b_bg, b_fg);
 
-    if st.bg_busy && st.bg_op_is_lock.is_some() {
-        let busy_lbl = if st.bg_op_is_lock == Some(true) {
+    if st.busy_op().is_some() {
+        let busy_lbl = if st.is_locking() {
             "Locking..."
         } else {
             "Unlocking..."
@@ -1199,7 +1316,7 @@ pub fn paint_shield_tab(
         let btn_rc = r(x1 - 154, hy + 3, x1, hy + 41);
         c.draw_glass_card(btn_rc, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER_STRONG, false);
         c.draw_text(fonts.f_bold, COL_MUTED, btn_rc, busy_lbl, 1, 1, true);
-    } else if !st.shield_locked && st.stale_state_cached {
+    } else if !locked && stale {
         let ubtn = r(x1 - 246, hy + 3, x1 - 134, hy + 41);
         c.draw_glass_card(ubtn, 10.0, COL_AMBER, COL_AMBER_BORDER, COL_AMBER_BORDER, false);
         c.draw_text(fonts.f_bold, COL_WHITE, ubtn, "Unblock OS", 1, 1, true);
@@ -1209,7 +1326,7 @@ pub fn paint_shield_tab(
         c.draw_text(fonts.f_bold, COL_WHITE, lbtn, if st.is_admin { "Lock (LIVE)" } else { "Lock (UAC)" }, 1, 1, true);
         hits.push((lbtn, ShieldAction::ToggleLockState));
     } else {
-        let btn_lbl = if st.shield_locked {
+        let btn_lbl = if locked {
             "Unblock Shield"
         } else if st.is_admin {
             "Lock Shield (LIVE)"
@@ -1220,9 +1337,9 @@ pub fn paint_shield_tab(
         c.draw_glass_card(
             btn_rc,
             10.0,
-            if st.shield_locked { COL_AMBER } else { COL_EMERALD_FILL_TOP },
-            if st.shield_locked { COL_AMBER_BORDER } else { COL_EMERALD },
-            if st.shield_locked { COL_AMBER_BORDER } else { COL_EMERALD },
+            if locked { COL_AMBER } else { COL_EMERALD_FILL_TOP },
+            if locked { COL_AMBER_BORDER } else { COL_EMERALD },
+            if locked { COL_AMBER_BORDER } else { COL_EMERALD },
             false,
         );
         c.draw_text(fonts.f_bold, COL_WHITE, btn_rc, btn_lbl, 1, 1, true);
@@ -1327,7 +1444,7 @@ pub fn paint_shield_tab(
                     if a.enabled { COL_EMERALD } else { COL_BORDER },
                     false,
                 );
-                let text_r = if st.shield_locked { row.right - 66 } else { row.right - 92 };
+                let text_r = if locked { row.right - 66 } else { row.right - 92 };
                 c.draw_text(fonts.f_bold, COL_TEXT, r(row.left + 10, row.top + 4, text_r, row.top + 23), &a.label, 0, 1, true);
                 let sub = if is_run {
                     format!("RUNNING · {}", a.exe_path)
@@ -1337,7 +1454,7 @@ pub fn paint_shield_tab(
                 c.draw_text(fonts.f_small, if is_run { COL_AMBER } else { COL_DIM }, r(row.left + 10, row.top + 23, text_r, row.top + 42), &sub, 0, 1, true);
                 c.draw_toggle_switch(r(row.right - 56, row.top + 12, row.right - 10, row.top + 34), a.enabled);
                 hits.push((row, ShieldAction::ToggleApp(idx)));
-                if !st.shield_locked {
+                if !locked {
                     let del_rc = r(row.right - 84, row.top + 11, row.right - 62, row.top + 35);
                     c.draw_glass_card(del_rc, 6.0, COL_CARD_TOP, COL_CARD_TOP, COL_BORDER, false);
                     c.draw_text(fonts.f_small, COL_ROSE, del_rc, "×", 1, 1, true);
@@ -1416,12 +1533,12 @@ pub fn paint_shield_tab(
                     if s.enabled { COL_EMERALD } else { COL_BORDER },
                     false,
                 );
-                let text_r = if st.shield_locked { row.right - 66 } else { row.right - 92 };
+                let text_r = if locked { row.right - 66 } else { row.right - 92 };
                 c.draw_text(fonts.f_bold, COL_TEXT, r(row.left + 10, row.top + 3, text_r, row.top + 21), &s.label, 0, 1, true);
                 c.draw_text(fonts.f_small, COL_DIM, r(row.left + 10, row.top + 21, text_r, row.top + 38), &format!("{} · SNI + Proxy + Hosts + Notif", s.domain), 0, 1, true);
                 c.draw_toggle_switch(r(row.right - 56, row.top + 10, row.right - 10, row.top + 32), s.enabled);
                 hits.push((row, ShieldAction::ToggleSite(idx)));
-                if !st.shield_locked {
+                if !locked {
                     let del_rc = r(row.right - 84, row.top + 9, row.right - 62, row.top + 33);
                     c.draw_glass_card(del_rc, 6.0, COL_CARD_TOP, COL_CARD_TOP, COL_BORDER, false);
                     c.draw_text(fonts.f_small, COL_ROSE, del_rc, "×", 1, 1, true);
@@ -1474,14 +1591,14 @@ pub fn paint_shield_tab(
                 c.draw_text(fonts.f_small, COL_MUTED, r(cr.left + 10, cr.top + 22, cr.right - 10, cr.bottom - 5), b_txt, 0, 0, false);
                 ry += ch + 7;
             }
-            let st_txt = if st.stale_state_cached {
+            let st_txt = if stale {
                 "OS check: leftover hosts/policy/recovery detected — click Unblock / Revert All below"
-            } else if st.shield_locked {
+            } else if locked {
                 "OS check: Shield active — click Unblock / Revert All (or Unlock Shield) to restore"
             } else {
                 "OS check: hosts, proxy & policy keys clean (no stale FLOCK locks)"
             };
-            let st_col = if st.stale_state_cached || st.shield_locked { COL_AMBER } else { COL_EMERALD };
+            let st_col = if stale || locked { COL_AMBER } else { COL_EMERALD };
             c.draw_text(fonts.f_small, st_col, r(body.left + 4, ry + 2, body.right - 4, body.bottom), st_txt, 0, 0, false);
         }
     }
@@ -1494,14 +1611,14 @@ pub fn paint_shield_tab(
     c.draw_glass_card(
         unb_rc,
         8.0,
-        if st.shield_locked || st.stale_state_cached { COL_AMBER } else { COL_INSET_TOP },
-        if st.shield_locked || st.stale_state_cached { COL_AMBER_BORDER } else { COL_INSET_TOP },
-        if st.shield_locked || st.stale_state_cached { COL_AMBER_BORDER } else { COL_BORDER },
+        if locked || stale { COL_AMBER } else { COL_INSET_TOP },
+        if locked || stale { COL_AMBER_BORDER } else { COL_INSET_TOP },
+        if locked || stale { COL_AMBER_BORDER } else { COL_BORDER },
         false,
     );
     c.draw_text(
         fonts.f_small,
-        if st.shield_locked || st.stale_state_cached { COL_WHITE } else { COL_AMBER },
+        if locked || stale { COL_WHITE } else { COL_AMBER },
         unb_rc,
         "Unblock / Revert All OS",
         1,
@@ -1682,12 +1799,12 @@ mod tests {
         assert!(msg3.contains("wait 5s"));
         assert!(check_pin_lockout(&st).is_some());
 
-        // Async queue retains transition request while bg_busy is true
+        // Async queue retains transition request inside ShieldPhase::Busy
         st.is_admin = true;
-        st.bg_busy = true;
+        st.begin_bg(Some(ShieldOp::Unlock));
         assert!(st.start_bg_lock().is_ok());
-        assert_eq!(st.pending_shield_op, Some(true));
+        assert_eq!(st.queued_op(), Some(ShieldOp::Lock));
         assert!(st.start_bg_unlock().is_ok());
-        assert_eq!(st.pending_shield_op, Some(false));
+        assert_eq!(st.queued_op(), Some(ShieldOp::Unlock));
     }
 }

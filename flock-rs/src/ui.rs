@@ -1357,7 +1357,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_GRACEFUL_QUIT => {
             // Only honor external `--stop-tray` updater shutdown when Shield is not actively locked.
-            if !st.shield.shield_locked && !(st.shield.bg_busy && st.shield.bg_op_is_lock == Some(true)) {
+            if !st.shield.is_locked() && !st.shield.is_locking() {
                 log_shield_event("GRACEFUL_QUIT", "external --stop-tray request");
                 st.explicit_quit = true;
                 DestroyWindow(hwnd);
@@ -1460,8 +1460,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if st.auto_relock_explorer
                     && st.shield_sync_with_vault
                     && st.shield.is_admin
-                    && (!st.shield.shield_locked
-                        || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(false)))
+                    && st.shield.wants_lock()
                 {
                     let _ = st.shield.start_bg_lock_with_trigger("wts_session_lock");
                 }
@@ -1481,8 +1480,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if st.auto_relock_explorer
                     && st.shield_sync_with_vault
                     && st.shield.is_admin
-                    && (!st.shield.shield_locked
-                        || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(false)))
+                    && st.shield.wants_lock()
                 {
                     let _ = st.shield.start_bg_lock_with_trigger("power_suspend");
                 }
@@ -1836,7 +1834,7 @@ fn on_timer_tick(st: &mut AppState) {
         .ok()
         .and_then(|mut g| g.take())
     {
-        st.shield.stale_state_cached = still_stale;
+        st.shield.set_stale_hint(still_stale);
         match res {
             Ok(Some(msg)) => {
                 st.shield.status_line = msg;
@@ -1873,7 +1871,7 @@ fn on_timer_tick(st: &mut AppState) {
         }
     }
     if let Some(outcome) = st.shield.poll_bg_result() {
-        let followup_busy = st.shield.bg_busy;
+        let followup_busy = st.shield.is_busy();
         let is_main = st.session.as_ref().map(|s| s.has_audit_priv).unwrap_or(false);
         let viewing_decoy = st.screen == Screen::Unlocked && !is_main;
         if !followup_busy {
@@ -2085,15 +2083,13 @@ fn handle_explorer_unlock(st: &mut AppState, event: OverlayUnlockEvent) {
                     let mut shield_tail = String::new();
                     let mut shield_err = false;
                     if st.shield_sync_with_vault
-                        && (st.shield.shield_locked
-                            || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(true))
-                            || has_stale_shield_state_fast())
+                        && (st.shield.wants_unlock() || has_stale_shield_state_fast())
                     {
                         if has_shield_pin() {
                             shield_tail = " · Shield PIN required".into();
                         } else {
                             match st.shield.start_bg_unlock_with_trigger("explorer_unlock") {
-                                Ok(()) if st.shield.bg_busy => {
+                                Ok(()) if st.shield.is_busy() => {
                                     shield_tail = " · Shield unlocking".into()
                                 }
                                 Ok(()) => {}
@@ -2158,7 +2154,7 @@ fn sync_hud_hotkey_labels(st: &AppState) {
 
 fn request_quit_app(st: &mut AppState) {
     let is_main = st.session.as_ref().map(|s| s.has_audit_priv).unwrap_or(false);
-    if st.shield.shield_locked && has_shield_pin() {
+    if st.shield.is_locked() && has_shield_pin() {
         if is_main {
             st.tab = Tab::Shield;
             st.status_msg = "Shield PIN active — unlock Shield first or run --cleanup".into();
@@ -2220,10 +2216,7 @@ fn spawn_async_reseal(st: &mut AppState, done_msg: &str) {
         c
     };
     st.pending_sync_shield_unlock = false;
-    if st.shield_sync_with_vault
-        && (!st.shield.shield_locked
-            || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(false)))
-    {
+    if st.shield_sync_with_vault && st.shield.wants_lock() {
         if st.shield.start_bg_lock().is_ok() {
             st.pending_sync_shield_lock = false;
         } else {
@@ -2344,10 +2337,7 @@ fn handle_hotkey_toggle(st: &mut AppState) {
         // waiting 10-15s for folder/file encryption to complete first!
         st.pending_sync_shield_unlock = false;
         st.pending_sync_shield_lock = false;
-        if st.shield_sync_with_vault
-            && (!st.shield.shield_locked
-                || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(false)))
-        {
+        if st.shield_sync_with_vault && st.shield.wants_lock() {
             if st.shield.start_bg_lock_with_trigger("hotkey_lock_all").is_err() {
                 st.pending_sync_shield_lock = true;
             }
@@ -2452,12 +2442,7 @@ fn handle_shield_hotkey_toggle(st: &mut AppState) {
     if st.busy {
         return;
     }
-    let effectively_locked = if st.shield.bg_busy {
-        matches!(st.shield.bg_op_is_lock, Some(true))
-            || (st.shield.bg_op_is_lock.is_none() && st.shield.shield_locked)
-    } else {
-        st.shield.shield_locked
-    };
+    let effectively_locked = st.shield.is_effectively_locked();
     if effectively_locked {
         trigger_hud_unlock_prompt(st, 1, true);
         return;
@@ -2466,7 +2451,7 @@ fn handle_shield_hotkey_toggle(st: &mut AppState) {
     let viewing_decoy = st.screen == Screen::Unlocked && !is_main_open;
     match st.shield.start_bg_lock() {
         Ok(()) => {
-            if st.shield.bg_busy {
+            if st.shield.is_busy() {
                 if !viewing_decoy {
                     st.status_msg = "Locking Shield...".into();
                     st.status_is_err = false;
@@ -2708,9 +2693,9 @@ fn handle_action(st: &mut AppState, act: Action) {
                         st.status_is_err = false;
                     }
                     Err(e) => {
-                        let sh_tail = if st.shield.shield_locked {
+                        let sh_tail = if st.shield.is_locked() {
                             " · Shield active"
-                        } else if st.shield.bg_busy && st.shield.bg_op_is_lock == Some(true) {
+                        } else if st.shield.is_locking() {
                             " · Shield locking"
                         } else {
                             ""
@@ -2793,9 +2778,9 @@ fn handle_action(st: &mut AppState, act: Action) {
                         }
                     },
                     Err(e) => {
-                        let sh_tail = if st.shield.shield_locked {
+                        let sh_tail = if st.shield.is_locked() {
                             " · Shield active"
-                        } else if st.shield.bg_busy && st.shield.bg_op_is_lock == Some(true) {
+                        } else if st.shield.is_locking() {
                             " · Shield locking"
                         } else {
                             ""
@@ -3452,10 +3437,7 @@ fn handle_action(st: &mut AppState, act: Action) {
                 // Sync OS Shield in parallel when locking all directories.
                 st.pending_sync_shield_unlock = false;
                 st.pending_sync_shield_lock = false;
-                if st.shield_sync_with_vault
-                    && (!st.shield.shield_locked
-                        || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(false)))
-                {
+                if st.shield_sync_with_vault && st.shield.wants_lock() {
                     if st.shield.start_bg_lock_with_trigger("ui_lock_all_dirs").is_err() {
                         st.pending_sync_shield_lock = true;
                     }
@@ -3523,15 +3505,13 @@ fn handle_action(st: &mut AppState, act: Action) {
                 let mut shield_note = "";
                 let mut shield_unlocking = false;
                 if st.shield_sync_with_vault
-                    && (st.shield.shield_locked
-                        || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(true))
-                        || has_stale_shield_state_fast())
+                    && (st.shield.wants_unlock() || has_stale_shield_state_fast())
                 {
                     if has_shield_pin() {
                         shield_note = " (Shield PIN required)";
                     } else if st.shield.start_bg_unlock_with_trigger("ui_unlock_all_dirs").is_err() {
                         st.pending_sync_shield_unlock = true;
-                    } else if st.shield.bg_busy {
+                    } else if st.shield.is_busy() {
                         shield_unlocking = true;
                     }
                 }
@@ -3593,10 +3573,7 @@ fn handle_action(st: &mut AppState, act: Action) {
                 // Sync OS Shield in parallel when locking all standalone files.
                 st.pending_sync_shield_unlock = false;
                 st.pending_sync_shield_lock = false;
-                if st.shield_sync_with_vault
-                    && (!st.shield.shield_locked
-                        || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(false)))
-                {
+                if st.shield_sync_with_vault && st.shield.wants_lock() {
                     if st.shield.start_bg_lock_with_trigger("ui_lock_all_files").is_err() {
                         st.pending_sync_shield_lock = true;
                     }
@@ -3659,15 +3636,13 @@ fn handle_action(st: &mut AppState, act: Action) {
                 let mut shield_note = "";
                 let mut shield_unlocking = false;
                 if st.shield_sync_with_vault
-                    && (st.shield.shield_locked
-                        || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(true))
-                        || has_stale_shield_state_fast())
+                    && (st.shield.wants_unlock() || has_stale_shield_state_fast())
                 {
                     if has_shield_pin() {
                         shield_note = " (Shield PIN required)";
                     } else if st.shield.start_bg_unlock_with_trigger("ui_unlock_all_files").is_err() {
                         st.pending_sync_shield_unlock = true;
-                    } else if st.shield.bg_busy {
+                    } else if st.shield.is_busy() {
                         shield_unlocking = true;
                     }
                 }
@@ -3735,10 +3710,7 @@ fn handle_action(st: &mut AppState, act: Action) {
                 // Engage OS Shield IN PARALLEL immediately (no 10-15s delay behind file encryption).
                 st.pending_sync_shield_unlock = false;
                 st.pending_sync_shield_lock = false;
-                if st.shield_sync_with_vault
-                    && (!st.shield.shield_locked
-                        || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(false)))
-                {
+                if st.shield_sync_with_vault && st.shield.wants_lock() {
                     if st.shield.start_bg_lock_with_trigger("ui_lock_all").is_err() {
                         st.pending_sync_shield_lock = true;
                     }
@@ -3810,15 +3782,13 @@ fn handle_action(st: &mut AppState, act: Action) {
                 let mut shield_note = "";
                 let mut shield_unlocking = false;
                 if st.shield_sync_with_vault
-                    && (st.shield.shield_locked
-                        || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(true))
-                        || has_stale_shield_state_fast())
+                    && (st.shield.wants_unlock() || has_stale_shield_state_fast())
                 {
                     if has_shield_pin() {
                         shield_note = " (Shield PIN required)";
                     } else if st.shield.start_bg_unlock_with_trigger("ui_unlock_all").is_err() {
                         st.pending_sync_shield_unlock = true;
-                    } else if st.shield.bg_busy {
+                    } else if st.shield.is_busy() {
                         shield_unlocking = true;
                     }
                 }
@@ -4318,13 +4288,10 @@ fn finish_background_job(st: &mut AppState, epoch: u64, outcome: JobOutcome) {
                     }
                     // Signing into the FLOCK GUI inspects the workspace WITHOUT silently unlocking Shield.
                     // Explicit Unlock All / HUD / Explorer / Shield-tab actions unlock Shield instead.
-                    let shield_note = if is_main
-                        && (st.shield.shield_locked
-                            || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(true)))
-                    {
+                    let shield_note = if is_main && (st.shield.is_locked() || st.shield.is_locking()) {
                         " · Shield active"
                     } else if is_main && has_stale_shield_state_fast() {
-                        st.shield.stale_state_cached = true;
+                        st.shield.set_stale_hint(true);
                         " · Stale Shield locks"
                     } else {
                         ""
@@ -4397,11 +4364,10 @@ fn finish_background_job(st: &mut AppState, epoch: u64, outcome: JobOutcome) {
             if msg.is_ok()
                 && hud_locked.is_some()
                 && want_shield_lock
-                && (!st.shield.shield_locked
-                    || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(false)))
+                && st.shield.wants_lock()
             {
                 match st.shield.start_bg_lock() {
-                    Ok(()) if st.shield.bg_busy => sync_tail = " · Shield locking".into(),
+                    Ok(()) if st.shield.is_busy() => sync_tail = " · Shield locking".into(),
                     Ok(()) => {}
                     Err(e) => {
                         sync_tail = format!(" · {e}");
@@ -4411,15 +4377,13 @@ fn finish_background_job(st: &mut AppState, epoch: u64, outcome: JobOutcome) {
             } else if msg.is_ok()
                 && hud_unlocked.is_some()
                 && want_shield_unlock
-                && (st.shield.shield_locked
-                    || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(true))
-                    || has_stale_shield_state_fast())
+                && (st.shield.wants_unlock() || has_stale_shield_state_fast())
             {
                 if has_shield_pin() {
                     sync_tail = " · Shield PIN required".into();
                 } else {
                     match st.shield.start_bg_unlock_with_trigger("ui_unlock_all") {
-                        Ok(()) if st.shield.bg_busy => sync_tail = " · Shield unlocking".into(),
+                        Ok(()) if st.shield.is_busy() => sync_tail = " · Shield unlocking".into(),
                         Ok(()) => {}
                         Err(e) => {
                             sync_tail = format!(" · Shield: {e}");
@@ -4435,9 +4399,9 @@ fn finish_background_job(st: &mut AppState, epoch: u64, outcome: JobOutcome) {
                         st.status_is_err = sync_err;
                     }
                     Err(e) => {
-                        let sh_tail = if st.shield.shield_locked {
+                        let sh_tail = if st.shield.is_locked() {
                             " · Shield active"
-                        } else if st.shield.bg_busy && st.shield.bg_op_is_lock == Some(true) {
+                        } else if st.shield.is_locking() {
                             " · Shield locking"
                         } else {
                             ""
@@ -4501,7 +4465,7 @@ fn finish_background_job(st: &mut AppState, epoch: u64, outcome: JobOutcome) {
                             }
                             let s_res = st.shield.start_bg_unlock_with_trigger("hud_shield_only");
                             let (msg_str, is_err) = match s_res {
-                                Ok(()) if st.shield.bg_busy => (
+                                Ok(()) if st.shield.is_busy() => (
                                     format!("Unlocking Shield via {}...", st.shield_hotkey_cfg.display_label()),
                                     false,
                                 ),
@@ -4516,7 +4480,7 @@ fn finish_background_job(st: &mut AppState, epoch: u64, outcome: JobOutcome) {
                             if let Some(ref hud) = st.hud {
                                 if !is_err {
                                     hud.set_shield_op(true);
-                                    if !st.shield.bg_busy {
+                                    if !st.shield.is_busy() {
                                         hud.complete_unlocking(1);
                                     }
                                 } else {
@@ -4532,15 +4496,13 @@ fn finish_background_job(st: &mut AppState, epoch: u64, outcome: JobOutcome) {
                         let mut shield_tail = String::new();
                         if unlock_ok
                             && st.shield_sync_with_vault
-                            && (st.shield.shield_locked
-                                || (st.shield.bg_busy && st.shield.bg_op_is_lock == Some(true))
-                                || has_stale_shield_state_fast())
+                            && (st.shield.wants_unlock() || has_stale_shield_state_fast())
                         {
                             if has_shield_pin() {
                                 shield_tail = " · Shield PIN required".into();
                             } else {
                                 match st.shield.start_bg_unlock_with_trigger("hud_unlock_all") {
-                                    Ok(()) if st.shield.bg_busy => {
+                                    Ok(()) if st.shield.is_busy() => {
                                         shield_tail = " · Shield unlocking".into()
                                     }
                                     Ok(()) => {}
@@ -6383,7 +6345,7 @@ fn paint_settings_tab(st: &mut AppState, c: &Canvas, rc: RECT) {
 
     let foot = rect(x0, foot_top, x1, rc.bottom - 10);
     c.draw_glass_card(foot, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
-    let foot_lbl = if st.shield.shield_locked {
+    let foot_lbl = if st.shield.is_locked() {
         format!("{hk_lbl} · Shield LOCKED")
     } else if st.shield_sync_with_vault {
         format!("{hk_lbl} · Shield linked")
