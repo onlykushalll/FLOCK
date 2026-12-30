@@ -107,13 +107,14 @@ pub enum BgShieldOutcome {
     Scanned(String),
     AppsDetected(Vec<AppRuleDisplay>),
     Unlocked(Result<String, String>),
-    Locked(Result<String, String>),
+    Locked(Result<(String, Vec<String>), String>),
 }
 
 pub struct ShieldState {
     pub is_admin: bool,
     pub subtab: ShieldSubTab,
     pub phase: ShieldPhase,
+    pub last_warnings: Vec<String>,
     pub strict_ip_block: bool,
     pub strict_browser_policy: bool,
     pub apps: Vec<AppRuleDisplay>,
@@ -202,6 +203,7 @@ impl ShieldState {
             } else {
                 ShieldPhase::Open
             },
+            last_warnings: Vec::new(),
             strict_ip_block,
             strict_browser_policy,
             apps,
@@ -516,6 +518,7 @@ impl ShieldState {
             }
             BgShieldOutcome::Unlocked(res) => match res {
                 Ok(msg) => {
+                    self.last_warnings.clear();
                     self.finish_bg_restore(false, has_stale_shield_state_fast());
                     self.status_line = msg.clone();
                     self.status_is_err = false;
@@ -527,8 +530,15 @@ impl ShieldState {
                 }
             },
             BgShieldOutcome::Locked(res) => match res {
-                Ok(msg) => {
-                    self.phase = ShieldPhase::Locked;
+                Ok((msg, warnings)) => {
+                    self.last_warnings = warnings.clone();
+                    self.phase = if warnings.is_empty() {
+                        ShieldPhase::Locked
+                    } else {
+                        ShieldPhase::Partial {
+                            failed: warnings.len().min(u8::MAX as usize) as u8,
+                        }
+                    };
                     self.pin_mode = None;
                     self.pin_input.zeroize();
                     self.pin_pending_new.zeroize();
@@ -536,11 +546,12 @@ impl ShieldState {
                         self.start_watchdog();
                     }
                     self.status_line = msg.clone();
-                    self.status_is_err = false;
+                    self.status_is_err = !warnings.is_empty();
                 }
                 Err(e) => {
+                    self.last_warnings = vec![e.clone()];
                     self.finish_bg_restore(false, has_stale_shield_state_fast());
-                    self.status_line = format!("Shield lock rolled back: {e}");
+                    self.status_line = format!("Blocking couldn't start: {e}");
                     self.status_is_err = true;
                 }
             },
@@ -669,22 +680,24 @@ impl ShieldState {
         self.status_is_err = false;
         thread::spawn(move || {
             let res = engage_live_lock(&apps, &sites, &self_exe, &px, strict_ip, strict_pol).map(|rep| {
-                let warn_tail = rep
-                    .warnings
-                    .first()
-                    .map(|w| format!(" · Warn: {w}"))
-                    .unwrap_or_default();
-                format!(
-                    "LIVE · {} apps · {} IFEO/{} NTFS · {} tabs · {} WFP · {} notif m/{} c (:{port}){warn_tail}",
-                    rep.apps_killed,
-                    rep.ifeo_count,
-                    rep.ntfs_count,
-                    rep.tabs_closed,
-                    rep.wfp_filters_count,
-                    rep.notifs_muted,
-                    rep.notifs_cleared,
-                    port = rep.proxy_port
-                )
+                let mut parts = Vec::new();
+                if rep.apps_killed > 0 {
+                    parts.push(format!("{} app{} closed", rep.apps_killed, if rep.apps_killed == 1 { "" } else { "s" }));
+                }
+                if rep.tabs_closed > 0 {
+                    parts.push(format!("{} tab{} closed", rep.tabs_closed, if rep.tabs_closed == 1 { "" } else { "s" }));
+                }
+                if rep.notifs_muted > 0 {
+                    parts.push(format!("{} muted", rep.notifs_muted));
+                }
+                let summary = if let Some(first_w) = rep.warnings.first() {
+                    format!("Partly blocking — {first_w}")
+                } else if parts.is_empty() {
+                    "Blocking active".into()
+                } else {
+                    format!("Blocking active · {}", parts.join(" · "))
+                };
+                (summary, rep.warnings)
             });
             let skip_rollback = matches!(
                 &res,

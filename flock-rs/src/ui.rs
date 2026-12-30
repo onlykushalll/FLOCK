@@ -3434,24 +3434,13 @@ fn handle_action(st: &mut AppState, act: Action) {
                         .collect();
                     spawn_close_explorer_windows(to_close);
                 }
-                // Sync OS Shield in parallel when locking all directories.
-                st.pending_sync_shield_unlock = false;
-                st.pending_sync_shield_lock = false;
-                if st.shield_sync_with_vault && st.shield.wants_lock() {
-                    if st.shield.start_bg_lock_with_trigger("ui_lock_all_dirs").is_err() {
-                        st.pending_sync_shield_lock = true;
-                    }
-                }
+                // Single-tab action: locks ONLY folders (never secretly changes app/site blocking).
                 set_app_busy(st, true, 0);
                 st.temp_explorer_peek = false;
                 st.ever_seen_open_tab = false;
                 let (eb, ef, hd) = estimate_dirs_workload(&sess, true);
                 st.prog.begin_prep_smart(2, ef.max(1), eb, hd, false);
-                st.status_msg = if st.shield_sync_with_vault {
-                    "Locking directories & Shield...".into()
-                } else {
-                    "Locking all directories...".into()
-                };
+                st.status_msg = "Locking all folders...".into();
                 st.status_is_err = false;
                 if let Some(ref hud) = st.hud {
                     hud.set_shield_op(false);
@@ -3499,30 +3488,11 @@ fn handle_action(st: &mut AppState, act: Action) {
                 if let Some(ref ov) = st.overlay {
                     ov.hide_immediately();
                 }
-                // Sync OS Shield unlock in parallel when unlocked without Extra Shield PIN.
-                st.pending_sync_shield_lock = false;
-                st.pending_sync_shield_unlock = false;
-                let mut shield_note = "";
-                let mut shield_unlocking = false;
-                if st.shield_sync_with_vault
-                    && (st.shield.wants_unlock() || has_stale_shield_state_fast())
-                {
-                    if has_shield_pin() {
-                        shield_note = " (Shield PIN required)";
-                    } else if st.shield.start_bg_unlock_with_trigger("ui_unlock_all_dirs").is_err() {
-                        st.pending_sync_shield_unlock = true;
-                    } else if st.shield.is_busy() {
-                        shield_unlocking = true;
-                    }
-                }
+                // Single-tab action: unlocks ONLY folders (never secretly drops app/site blocking).
                 set_app_busy(st, true, 0);
                 let (eb, ef, hd) = estimate_dirs_workload(&sess, false);
                 st.prog.begin_prep_smart(2, ef.max(1), eb, hd, false);
-                st.status_msg = if shield_unlocking {
-                    "Unlocking directories & Shield...".into()
-                } else {
-                    format!("Unlocking all directories...{shield_note}")
-                };
+                st.status_msg = "Unlocking all folders...".into();
                 st.status_is_err = false;
                 if let Some(ref hud) = st.hud {
                     hud.set_shield_op(false);
@@ -3570,22 +3540,11 @@ fn handle_action(st: &mut AppState, act: Action) {
                     st.session = Some(sess);
                     return;
                 }
-                // Sync OS Shield in parallel when locking all standalone files.
-                st.pending_sync_shield_unlock = false;
-                st.pending_sync_shield_lock = false;
-                if st.shield_sync_with_vault && st.shield.wants_lock() {
-                    if st.shield.start_bg_lock_with_trigger("ui_lock_all_files").is_err() {
-                        st.pending_sync_shield_lock = true;
-                    }
-                }
+                // Single-tab action: locks ONLY standalone files (never secretly changes app/site blocking).
                 set_app_busy(st, true, 0);
                 let (eb, ef, hd) = estimate_files_workload(&sess, true);
                 st.prog.begin_prep_smart(2, ef.max(1), eb, hd, false);
-                st.status_msg = if st.shield_sync_with_vault {
-                    "Encrypting files & locking Shield...".into()
-                } else {
-                    "Encrypting & locking all files...".into()
-                };
+                st.status_msg = "Locking all files...".into();
                 st.status_is_err = false;
                 if let Some(ref hud) = st.hud {
                     hud.set_shield_op(false);
@@ -3630,30 +3589,11 @@ fn handle_action(st: &mut AppState, act: Action) {
                     st.session = Some(sess);
                     return;
                 }
-                // Sync OS Shield unlock in parallel when unlocked without Extra Shield PIN.
-                st.pending_sync_shield_lock = false;
-                st.pending_sync_shield_unlock = false;
-                let mut shield_note = "";
-                let mut shield_unlocking = false;
-                if st.shield_sync_with_vault
-                    && (st.shield.wants_unlock() || has_stale_shield_state_fast())
-                {
-                    if has_shield_pin() {
-                        shield_note = " (Shield PIN required)";
-                    } else if st.shield.start_bg_unlock_with_trigger("ui_unlock_all_files").is_err() {
-                        st.pending_sync_shield_unlock = true;
-                    } else if st.shield.is_busy() {
-                        shield_unlocking = true;
-                    }
-                }
+                // Single-tab action: unlocks ONLY standalone files (never secretly drops app/site blocking).
                 set_app_busy(st, true, 0);
                 let (eb, ef, hd) = estimate_files_workload(&sess, false);
                 st.prog.begin_prep_smart(2, ef.max(1), eb, hd, false);
-                st.status_msg = if shield_unlocking {
-                    "Decrypting files & unlocking Shield...".into()
-                } else {
-                    format!("Decrypting & unlocking all files...{shield_note}")
-                };
+                st.status_msg = "Unlocking all files...".into();
                 st.status_is_err = false;
                 if let Some(ref hud) = st.hud {
                     hud.set_shield_op(false);
