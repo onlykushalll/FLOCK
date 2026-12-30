@@ -173,21 +173,13 @@ impl ShieldState {
             false
         };
         let (status_line, status_is_err) = if !start_live_runtime {
-            ("Snapshot preview mode".into(), false)
+            ("Preview mode".into(), false)
         } else if is_admin && stale_fast {
-            ("Checking previous Shield state...".into(), false)
+            ("Checking previous blocking state...".into(), false)
+        } else if is_admin {
+            ("Ready to block apps and websites".into(), false)
         } else {
-            let px = proxy
-                .as_ref()
-                .map(|p| format!("127.0.0.1:{}", p.addr().port()))
-                .unwrap_or_else(|| "off".into());
-            if is_admin && is_installed_protected() {
-                (format!("Admin No-UAC armed · Loopback {px} · Protected install"), false)
-            } else if is_admin {
-                (format!("Admin armed · Loopback {px} · Ready for Live Shield"), false)
-            } else {
-                ("Standard mode · Click Lock Now (UAC) to engage OS blocking".into(), false)
-            }
+            ("Windows will ask for admin once to block apps and sites".into(), false)
         };
 
         let watch_cfg = Arc::new(Mutex::new(WatchCfg {
@@ -1281,6 +1273,58 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
     false
 }
 
+/// Strips raw PackageFamilyName hashes and parenthetical technical suffixes for display.
+pub fn clean_app_display_label(a: &AppRuleDisplay) -> String {
+    let raw = a.label.trim();
+    if raw.is_empty() {
+        return "App".into();
+    }
+    let lowered = raw.to_ascii_lowercase();
+    if lowered.contains("onedrive app") {
+        return "Photos (OneDrive)".into();
+    }
+    let mut s = raw
+        .replace("(Microsoft Store)", "")
+        .replace("(Full Browser Block)", "")
+        .replace("(Store App)", "")
+        .replace("(Classic)", "")
+        .trim()
+        .to_string();
+    // Turn raw package family names like "Clipchamp.Clipchamp_yxz26nhyzhsrt" into "Clipchamp".
+    if let Some((left, _hash)) = s.rsplit_once('_') {
+        if !left.contains(' ') && left.contains('.') {
+            s = left.split('.').last().unwrap_or(left).to_string();
+        }
+    }
+    let out = s.trim().to_string();
+    if out.is_empty() {
+        raw.to_string()
+    } else {
+        out
+    }
+}
+
+fn clean_app_subtitle(a: &AppRuleDisplay, is_running: bool) -> String {
+    let kind = if a.uwp_pfn.is_some() {
+        "Store app"
+    } else if a.exe_path.to_ascii_lowercase().contains("chrome.exe")
+        || a.exe_path.to_ascii_lowercase().contains("brave.exe")
+        || a.exe_path.to_ascii_lowercase().contains("firefox.exe")
+        || a.exe_path.to_ascii_lowercase().contains("msedge.exe")
+    {
+        "Browser"
+    } else {
+        "Desktop app"
+    };
+    if is_running {
+        format!("Running now · {kind}")
+    } else if a.label.to_ascii_lowercase().contains("onedrive app") {
+        "Store app · keeps OneDrive sync on".into()
+    } else {
+        kind.into()
+    }
+}
+
 fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     RECT { left, top, right, bottom }
 }
@@ -1302,51 +1346,48 @@ pub fn paint_shield_tab(
     let hy = rc.top + 10;
     let locked = st.is_locked();
     let stale = st.needs_repair();
+    let is_partial = matches!(st.phase, ShieldPhase::Partial { .. });
     let (badge, b_fg, b_bg) = if st.is_locking() {
-        ("LOCKING...", COL_AMBER, COL_AMBER_GLOW)
+        ("Turning on...", COL_AMBER, COL_AMBER_GLOW)
     } else if st.is_unlocking() {
-        ("UNLOCKING...", COL_SKY, COL_SEALED_GLOW)
+        ("Turning off...", COL_SKY, COL_SEALED_GLOW)
+    } else if is_partial {
+        ("Partly blocking", COL_AMBER, COL_AMBER_GLOW)
     } else if locked {
-        ("LIVE LOCKED", COL_ROSE, COL_ROSE_GLOW)
+        ("Blocking", COL_ROSE, COL_ROSE_GLOW)
     } else if stale {
-        ("STALE LOCKS", COL_AMBER, COL_AMBER_BORDER)
-    } else if st.is_admin && is_installed_protected() {
-        ("ADMIN NO-UAC", COL_EMERALD, COL_EMERALD_GLOW)
-    } else if st.is_admin {
-        ("ADMIN ARMED", COL_EMERALD, COL_EMERALD_GLOW)
+        ("Needs repair", COL_AMBER, COL_AMBER_BORDER)
     } else {
-        ("READY (UAC)", COL_SEALED_INK, COL_SEALED_GLOW)
+        ("Not blocking", COL_EMERALD, COL_EMERALD_GLOW)
     };
-    c.draw_text(fonts.f_bold, COL_TEXT, r(x0 + 2, hy, x0 + 132, hy + 24), "SHIELD GUARD", 0, 1, true);
-    c.draw_pill_badge(r(x0 + 2, hy + 24, x0 + 114, hy + 42), fonts.f_small, badge, b_fg, b_bg, b_fg);
+    c.draw_text(fonts.f_bold, COL_TEXT, r(x0 + 2, hy, x0 + 180, hy + 24), "APP & SITE BLOCKING", 0, 1, true);
+    c.draw_pill_badge(r(x0 + 2, hy + 24, x0 + 122, hy + 42), fonts.f_small, badge, b_fg, b_bg, b_fg);
 
     if st.busy_op().is_some() {
         let busy_lbl = if st.is_locking() {
-            "Locking..."
+            "Turning on..."
         } else {
-            "Unlocking..."
+            "Turning off..."
         };
-        let btn_rc = r(x1 - 154, hy + 3, x1, hy + 41);
+        let btn_rc = r(x1 - 134, hy + 3, x1, hy + 41);
         c.draw_glass_card(btn_rc, 10.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER_STRONG, false);
         c.draw_text(fonts.f_bold, COL_MUTED, btn_rc, busy_lbl, 1, 1, true);
     } else if !locked && stale {
-        let ubtn = r(x1 - 246, hy + 3, x1 - 134, hy + 41);
+        let ubtn = r(x1 - 210, hy + 3, x1 - 118, hy + 41);
         c.draw_glass_card(ubtn, 10.0, COL_AMBER, COL_AMBER_BORDER, COL_AMBER_BORDER, false);
-        c.draw_text(fonts.f_bold, COL_WHITE, ubtn, "Unblock OS", 1, 1, true);
+        c.draw_text(fonts.f_bold, COL_WHITE, ubtn, "Fix", 1, 1, true);
         hits.push((ubtn, ShieldAction::ForceCleanup));
-        let lbtn = r(x1 - 128, hy + 3, x1, hy + 41);
+        let lbtn = r(x1 - 110, hy + 3, x1, hy + 41);
         c.draw_glass_card(lbtn, 10.0, COL_EMERALD_FILL_TOP, COL_EMERALD, COL_EMERALD, false);
-        c.draw_text(fonts.f_bold, COL_WHITE, lbtn, if st.is_admin { "Lock (LIVE)" } else { "Lock (UAC)" }, 1, 1, true);
+        c.draw_text(fonts.f_bold, COL_WHITE, lbtn, "Turn on", 1, 1, true);
         hits.push((lbtn, ShieldAction::ToggleLockState));
     } else {
         let btn_lbl = if locked {
-            "Unblock Shield"
-        } else if st.is_admin {
-            "Lock Shield (LIVE)"
+            "Turn off"
         } else {
-            "Lock Now (UAC)"
+            "Turn on"
         };
-        let btn_rc = r(x1 - 154, hy + 3, x1, hy + 41);
+        let btn_rc = r(x1 - 134, hy + 3, x1, hy + 41);
         c.draw_glass_card(
             btn_rc,
             10.0,
@@ -1359,13 +1400,13 @@ pub fn paint_shield_tab(
         hits.push((btn_rc, ShieldAction::ToggleLockState));
     }
 
-    // Sub-tabs: Apps | Websites | Safety
+    // Sub-tabs: Apps | Websites | Options
     let sy = hy + 50;
     let sw = (cw - 12) / 3;
     for (i, (lbl, tb)) in [
         ("Apps", ShieldSubTab::Apps),
         ("Websites", ShieldSubTab::Websites),
-        ("Safety", ShieldSubTab::Safety),
+        ("Options", ShieldSubTab::Safety),
     ]
     .into_iter()
     .enumerate()
@@ -1400,7 +1441,7 @@ pub fn paint_shield_tab(
                 fonts.f_small,
                 COL_MUTED,
                 r(body.left + 2, body.top, body.right - 166, body.top + 26),
-                &format!("APPS ({enabled_cnt}/{}) · Kill + IFEO + NTFS", st.apps.len()),
+                &format!("APPS ({enabled_cnt} of {} selected)", st.apps.len()),
                 0,
                 1,
                 true,
@@ -1458,12 +1499,9 @@ pub fn paint_shield_tab(
                     false,
                 );
                 let text_r = if locked { row.right - 66 } else { row.right - 92 };
-                c.draw_text(fonts.f_bold, COL_TEXT, r(row.left + 10, row.top + 4, text_r, row.top + 23), &a.label, 0, 1, true);
-                let sub = if is_run {
-                    format!("RUNNING · {}", a.exe_path)
-                } else {
-                    a.exe_path.clone()
-                };
+                let disp_lbl = clean_app_display_label(a);
+                c.draw_text(fonts.f_bold, COL_TEXT, r(row.left + 10, row.top + 4, text_r, row.top + 23), &disp_lbl, 0, 1, true);
+                let sub = clean_app_subtitle(a, is_run);
                 c.draw_text(fonts.f_small, if is_run { COL_AMBER } else { COL_DIM }, r(row.left + 10, row.top + 23, text_r, row.top + 42), &sub, 0, 1, true);
                 c.draw_toggle_switch(r(row.right - 56, row.top + 12, row.right - 10, row.top + 34), a.enabled);
                 hits.push((row, ShieldAction::ToggleApp(idx)));
@@ -1547,8 +1585,14 @@ pub fn paint_shield_tab(
                     false,
                 );
                 let text_r = if locked { row.right - 66 } else { row.right - 92 };
+                let is_preset = !crate::shield::domain_hash::preset_title_suffixes(&s.domain).is_empty();
+                let s_sub = if is_preset {
+                    format!("{} · app & web", s.domain)
+                } else {
+                    format!("{} · web only", s.domain)
+                };
                 c.draw_text(fonts.f_bold, COL_TEXT, r(row.left + 10, row.top + 3, text_r, row.top + 21), &s.label, 0, 1, true);
-                c.draw_text(fonts.f_small, COL_DIM, r(row.left + 10, row.top + 21, text_r, row.top + 38), &format!("{} · SNI + Proxy + Hosts + Notif", s.domain), 0, 1, true);
+                c.draw_text(fonts.f_small, COL_DIM, r(row.left + 10, row.top + 21, text_r, row.top + 38), &s_sub, 0, 1, true);
                 c.draw_toggle_switch(r(row.right - 56, row.top + 10, row.right - 10, row.top + 32), s.enabled);
                 hits.push((row, ShieldAction::ToggleSite(idx)));
                 if !locked {
@@ -1562,12 +1606,12 @@ pub fn paint_shield_tab(
             }
             let first = if drawn == 0 { 0 } else { st.site_scroll + 1 };
             let last = st.site_scroll + drawn;
-            let (blk, alw) = st.proxy.as_ref().map(|p| p.stats()).unwrap_or((0, 0));
+            let (blk, _alw) = st.proxy.as_ref().map(|p| p.stats()).unwrap_or((0, 0));
             c.draw_text(
                 fonts.f_small,
                 COL_SKY,
                 r(body.left + 2, body.bottom - 20, body.right, body.bottom),
-                &format!("Relay: {blk} blk · {alw} ok · {first}–{last}/{}", st.sites.len()),
+                &format!("Blocked attempts: {blk} · Showing {first}–{last} of {}", st.sites.len()),
                 0,
                 1,
                 true,
@@ -1578,23 +1622,28 @@ pub fn paint_shield_tab(
             let pin_set = has_shield_pin();
             let pin_rc = r(body.left, body.top + 2, body.left + tw3, body.top + 42);
             c.draw_glass_card(pin_rc, 9.0, COL_INSET_TOP, COL_INSET_TOP, if pin_set { COL_EMERALD } else { COL_BORDER }, false);
-            c.draw_text(fonts.f_small, if pin_set { COL_EMERALD } else { COL_TEXT }, pin_rc, if pin_set { "Shield PIN: ON" } else { "Extra Shield PIN" }, 1, 1, true);
+            c.draw_text(fonts.f_small, if pin_set { COL_EMERALD } else { COL_TEXT }, pin_rc, if pin_set { "Extra PIN: On" } else { "Extra PIN" }, 1, 1, true);
             hits.push((pin_rc, ShieldAction::TriggerPinSetupOrClear));
 
             let ip_rc = r(pin_rc.right + 6, body.top + 2, pin_rc.right + 6 + tw3, body.top + 42);
             c.draw_glass_card(ip_rc, 9.0, COL_INSET_TOP, COL_INSET_TOP, if st.strict_ip_block { COL_AMBER_BORDER } else { COL_EMERALD }, false);
-            c.draw_text(fonts.f_small, if st.strict_ip_block { COL_AMBER } else { COL_MUTED }, ip_rc, if st.strict_ip_block { "CDN IP: ON" } else { "CDN IP: Off" }, 1, 1, true);
+            c.draw_text(fonts.f_small, if st.strict_ip_block { COL_AMBER } else { COL_MUTED }, ip_rc, if st.strict_ip_block { "Extra IP: On" } else { "Extra IP: Off" }, 1, 1, true);
             hits.push((ip_rc, ShieldAction::ToggleStrictIpBlock));
 
             let pol_rc = r(ip_rc.right + 6, body.top + 2, body.right, body.top + 42);
             c.draw_glass_card(pol_rc, 9.0, COL_INSET_TOP, COL_INSET_TOP, if st.strict_browser_policy { COL_AMBER_BORDER } else { COL_EMERALD }, false);
-            c.draw_text(fonts.f_small, if st.strict_browser_policy { COL_AMBER } else { COL_EMERALD }, pol_rc, if st.strict_browser_policy { "Policy: Strict" } else { "Revert: Instant" }, 1, 1, true);
+            c.draw_text(fonts.f_small, if st.strict_browser_policy { COL_AMBER } else { COL_EMERALD }, pol_rc, if st.strict_browser_policy { "Strict browser" } else { "Fast unblock" }, 1, 1, true);
             hits.push((pol_rc, ShieldAction::ToggleStrictBrowserPolicy));
 
-            let cards = [
-                ("APPS & ANTI-BYPASS", "Kills Store/PWA/Win32 apps; IFEO + NTFS Deny + 250ms UIA2 watchdog. Removing an app cleans leftover FLOCK locks.", 68),
-                ("NOTIFICATIONS", "Mutes AUMIDs, blocks push policies & clears toasts. Mute/policy revert on unlock (cleared toasts cannot re-queue).", 74),
-                ("INSTANT REVERT & POLICY", "Default Instant Revert skips URLBlocklist/ProxySettings so unlock clears in <100ms without restarting browsers. Policy: Strict adds them (needs Reload Browsers).", 78),
+            let warn_body = if let Some(first_w) = st.last_warnings.first() {
+                format!("Last issue: {first_w}")
+            } else {
+                "Windows asks for admin once when turning blocking on or off. Leaving Fast unblock on restores websites immediately without restarting browsers.".into()
+            };
+            let cards: [(&str, &str, i32); 3] = [
+                ("HOW BLOCKING WORKS", "Closes selected apps and blocks selected websites and their notifications while on. Multi-tab work windows stay open.", 68),
+                ("EXTRA IP & BROWSER OPTIONS", "Leave Extra IP off if normal sites slow down. Strict browser lock is stronger but needs Reload browsers after turning off.", 72),
+                ("STATUS & PERMISSIONS", &warn_body, 72),
             ];
             let mut ry = body.top + 48;
             for (h_txt, b_txt, ch) in cards {
@@ -1605,13 +1654,15 @@ pub fn paint_shield_tab(
                 ry += ch + 7;
             }
             let st_txt = if stale {
-                "OS check: leftover hosts/policy/recovery detected — click Unblock / Revert All below"
+                "Leftover blocking settings found — click Turn off all blocking below to repair."
+            } else if is_partial {
+                "Some layers reported warnings — click Turn off all blocking or retry."
             } else if locked {
-                "OS check: Shield active — click Unblock / Revert All (or Unlock Shield) to restore"
+                "Blocking is currently on. Click Turn off all blocking to restore normal access."
             } else {
-                "OS check: hosts, proxy & policy keys clean (no stale FLOCK locks)"
+                "Everything looks clean. No leftover blocking settings detected."
             };
-            let st_col = if stale || locked { COL_AMBER } else { COL_EMERALD };
+            let st_col = if stale || is_partial || locked { COL_AMBER } else { COL_EMERALD };
             c.draw_text(fonts.f_small, st_col, r(body.left + 4, ry + 2, body.right - 4, body.bottom), st_txt, 0, 0, false);
         }
     }
@@ -1633,7 +1684,7 @@ pub fn paint_shield_tab(
         fonts.f_small,
         if locked || stale { COL_WHITE } else { COL_AMBER },
         unb_rc,
-        "Unblock / Revert All OS",
+        "Turn off all blocking",
         1,
         1,
         true,
@@ -1642,7 +1693,7 @@ pub fn paint_shield_tab(
 
     let rel_rc = r(unb_rc.right + 8, act_top, x1, act_bot);
     c.draw_glass_card(rel_rc, 8.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
-    c.draw_text(fonts.f_small, COL_SKY, rel_rc, "Reload Browsers (Clear Cache)", 1, 1, true);
+    c.draw_text(fonts.f_small, COL_SKY, rel_rc, "Reload browsers", 1, 1, true);
     hits.push((rel_rc, ShieldAction::ReloadBrowsers));
 
     // Optional Shield PIN prompt overlay
@@ -1747,7 +1798,7 @@ pub fn paint_hotkey_modal(
         hits.push((pr, HotkeyModalAction::ApplyPreset(cfg)));
     }
 
-    let status_txt = err_msg.unwrap_or("Saved HMAC-authenticated · Same password unlocks both");
+    let status_txt = err_msg.unwrap_or("Same main passcode unlocks both files and blocking");
     let status_col = if err_msg.is_some() { COL_ROSE } else { COL_DIM };
     c.draw_text(fonts.f_small, status_col, r(dlg.left + 16, dlg.top + 269, dlg.right - 16, dlg.top + 288), status_txt, 1, 1, true);
 
@@ -1819,5 +1870,20 @@ mod tests {
         assert_eq!(st.queued_op(), Some(ShieldOp::Lock));
         assert!(st.start_bg_unlock().is_ok());
         assert_eq!(st.queued_op(), Some(ShieldOp::Unlock));
+
+        let clip = AppRuleDisplay {
+            label: "Clipchamp.Clipchamp_yxz26nhyzhsrt (Store App)".into(),
+            exe_path: "Clipchamp.Clipchamp_yxz26nhyzhsrt".into(),
+            uwp_pfn: Some("Clipchamp.Clipchamp_yxz26nhyzhsrt".into()),
+            enabled: false,
+        };
+        assert_eq!(clean_app_display_label(&clip), "Clipchamp");
+        let od = AppRuleDisplay {
+            label: "Microsoft Photos (OneDrive App)".into(),
+            exe_path: "OneDrive.App.exe".into(),
+            uwp_pfn: Some("Microsoft.OneDrive.Photos_8wekyb3d8bbwe".into()),
+            enabled: true,
+        };
+        assert_eq!(clean_app_display_label(&od), "Photos (OneDrive)");
     }
 }
