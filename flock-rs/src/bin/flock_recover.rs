@@ -1438,7 +1438,7 @@ fn cmd_salvage_v5(
     }
 
     for (q_name, q_path) in q_dirs {
-        let slug = q_name.trim_end_matches(".q");
+        let slug = q_name.strip_suffix(".q").unwrap_or(&q_name);
         let dst_q = salvage_root.join(sanitize_leaf_label(slug, "quarantine"));
         // Copy `.q\tree` even if `<slug>.dat` or `caches.hc` also exists!
         let tree_p = q_path.join("tree");
@@ -1477,26 +1477,66 @@ fn cmd_salvage_v5(
                 }
             }
         }
-        // Also salvage any raw V4 `*.b` files or `origin.bin` marker without modifying ACLs.
-        if let Ok(rd) = fs::read_dir(&q_path) {
-            for er in rd.flatten() {
-                let fp = er.path();
-                let fn_s = er.file_name().to_string_lossy().into_owned();
-                if fp.is_file() && (fn_s.ends_with(".b") || fn_s == "origin.bin") {
-                    let sub = if fn_s.ends_with(".b") { "v4_blobs" } else { "meta" };
-                    let mut tb = 0u64;
-                    match copy_file_readonly(&fp, &dst_q.join(sub).join(&fn_s), &mut tb) {
-                        Ok(_) => {
-                            sum.ok += 1;
-                            sum.files = sum.files.saturating_add(1);
-                            sum.bytes = sum.bytes.saturating_add(tb);
-                        }
+        // Probe direct child metadata files first (works even under non-recursive DENY via Bypass Traverse Checking).
+        for meta_name in ["origin.bin", "caches.hc"] {
+            let mp = q_path.join(meta_name);
+            if mp.is_file() && !is_reparse_point(&mp) {
+                let mut tb = 0u64;
+                match copy_file_readonly(&mp, &dst_q.join("meta").join(meta_name), &mut tb) {
+                    Ok(_) => {
+                        sum.ok += 1;
+                        sum.files = sum.files.saturating_add(1);
+                        sum.bytes = sum.bytes.saturating_add(tb);
+                    }
+                    Err(e) => {
+                        sum.failed += 1;
+                        sum.errors.push(format!("{}: {e}", mp.display()));
+                    }
+                }
+            }
+        }
+        // Also salvage any raw V4 `*.b` files without modifying ACLs; report cleanly if `.q` listing is ACL-denied.
+        match fs::read_dir(&q_path) {
+            Ok(rd) => {
+                for er in rd {
+                    let ent = match er {
+                        Ok(x) => x,
                         Err(e) => {
                             sum.failed += 1;
-                            sum.errors.push(format!("{}: {e}", fp.display()));
+                            sum.errors.push(format!("read_dir {}: {e}", q_path.display()));
+                            continue;
+                        }
+                    };
+                    let fp = ent.path();
+                    let fn_s = ent.file_name().to_string_lossy().into_owned();
+                    if fn_s.ends_with(".b") && fp.is_file() {
+                        if is_reparse_point(&fp) {
+                            sum.failed += 1;
+                            sum.errors.push(format!("skipped reparse point: {}", fp.display()));
+                            continue;
+                        }
+                        let mut tb = 0u64;
+                        match copy_file_readonly(&fp, &dst_q.join("v4_blobs").join(&fn_s), &mut tb) {
+                            Ok(_) => {
+                                sum.ok += 1;
+                                sum.files = sum.files.saturating_add(1);
+                                sum.bytes = sum.bytes.saturating_add(tb);
+                            }
+                            Err(e) => {
+                                sum.failed += 1;
+                                sum.errors.push(format!("{}: {e}", fp.display()));
+                            }
                         }
                     }
                 }
+            }
+            Err(e) => {
+                eprintln!(
+                    "SALVAGE WARN [dir-list] {}: {e} (tree/hc/origin.bin/caches.hc were probed directly; use restore-all --vault for V4 *.b blobs)",
+                    q_path.display()
+                );
+                sum.failed += 1;
+                sum.errors.push(format!("list {}: {e}", q_path.display()));
             }
         }
     }
@@ -1515,9 +1555,17 @@ fn cmd_salvage_v5(
                 continue;
             }
         };
-        for er in rd.flatten() {
-            let p = er.path();
-            let name = er.file_name().to_string_lossy().into_owned();
+        for er in rd {
+            let ent = match er {
+                Ok(x) => x,
+                Err(e) => {
+                    sum.failed += 1;
+                    sum.errors.push(format!("read_dir {}: {e}", extra.display()));
+                    continue;
+                }
+            };
+            let p = ent.path();
+            let name = ent.file_name().to_string_lossy().into_owned();
             if name.ends_with(".stage") && p.is_file() && !is_reparse_point(&p) {
                 stage_files.push((name, p));
             }

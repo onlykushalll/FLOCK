@@ -6877,6 +6877,7 @@ mod tests {
         };
 
         render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-locked.png"));
+        render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, 560, &dir.join("compact-locked.png"));
         render_fn(
             &mut |c, w, h| paint_overlay_preview(c, &st.fonts, w, h, "test flock", 4),
             760,
@@ -6949,10 +6950,13 @@ mod tests {
             st.tab = Tab::Shield;
             st.shield.subtab = crate::shield_ui::ShieldSubTab::Apps;
             render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-blocked-apps.png"));
+            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, 560, &dir.join("compact-blocked-apps.png"));
             st.shield.subtab = crate::shield_ui::ShieldSubTab::Websites;
             render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-blocked-sites.png"));
+            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, 560, &dir.join("compact-blocked-sites.png"));
             st.shield.subtab = crate::shield_ui::ShieldSubTab::Safety;
             render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, WIN_H, &dir.join("light-blocked-options.png"));
+            render_fn(&mut |c, w, h| paint_app(&mut st, c, w, h), WIN_W, 560, &dir.join("compact-blocked-options.png"));
             st.tab = Tab::Settings;
             let orig_sync = st.shield_sync_with_vault;
             st.settings_subtab = SettingsSubTab::General;

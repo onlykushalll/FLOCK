@@ -1618,52 +1618,73 @@ pub fn paint_shield_tab(
             );
         }
         ShieldSubTab::Safety => {
+            let body_h = body.bottom - body.top;
+            let tight = body_h < 270;
             let tw3 = (cw - 12) / 3;
+            let btn_h = if tight { 32 } else { 40 };
             let pin_set = has_shield_pin();
-            let pin_rc = r(body.left, body.top + 2, body.left + tw3, body.top + 42);
+            let pin_rc = r(body.left, body.top + 2, body.left + tw3, body.top + 2 + btn_h);
             c.draw_glass_card(pin_rc, 9.0, COL_INSET_TOP, COL_INSET_TOP, if pin_set { COL_EMERALD } else { COL_BORDER }, false);
             c.draw_text(fonts.f_small, if pin_set { COL_EMERALD } else { COL_TEXT }, pin_rc, if pin_set { "Extra PIN: On" } else { "Extra PIN" }, 1, 1, true);
             hits.push((pin_rc, ShieldAction::TriggerPinSetupOrClear));
 
-            let ip_rc = r(pin_rc.right + 6, body.top + 2, pin_rc.right + 6 + tw3, body.top + 42);
+            let ip_rc = r(pin_rc.right + 6, body.top + 2, pin_rc.right + 6 + tw3, body.top + 2 + btn_h);
             c.draw_glass_card(ip_rc, 9.0, COL_INSET_TOP, COL_INSET_TOP, if st.strict_ip_block { COL_AMBER_BORDER } else { COL_EMERALD }, false);
             c.draw_text(fonts.f_small, if st.strict_ip_block { COL_AMBER } else { COL_MUTED }, ip_rc, if st.strict_ip_block { "Extra IP: On" } else { "Extra IP: Off" }, 1, 1, true);
             hits.push((ip_rc, ShieldAction::ToggleStrictIpBlock));
 
-            let pol_rc = r(ip_rc.right + 6, body.top + 2, body.right, body.top + 42);
+            let pol_rc = r(ip_rc.right + 6, body.top + 2, body.right, body.top + 2 + btn_h);
             c.draw_glass_card(pol_rc, 9.0, COL_INSET_TOP, COL_INSET_TOP, if st.strict_browser_policy { COL_AMBER_BORDER } else { COL_EMERALD }, false);
             c.draw_text(fonts.f_small, if st.strict_browser_policy { COL_AMBER } else { COL_EMERALD }, pol_rc, if st.strict_browser_policy { "Strict browser" } else { "Fast unblock" }, 1, 1, true);
             hits.push((pol_rc, ShieldAction::ToggleStrictBrowserPolicy));
 
             let warn_body = if let Some(first_w) = st.last_warnings.first() {
                 format!("Last issue: {first_w}")
+            } else if tight {
+                "Admin prompt runs once. Fast unblock restores sites without restart.".into()
             } else {
                 "Windows asks for admin once when turning blocking on or off. Leaving Fast unblock on restores websites immediately without restarting browsers.".into()
             };
-            let cards: [(&str, &str, i32); 3] = [
-                ("HOW BLOCKING WORKS", "Closes selected apps and blocks selected websites and their notifications while on. Multi-tab work windows stay open.", 68),
-                ("EXTRA IP & BROWSER OPTIONS", "Leave Extra IP off if normal sites slow down. Strict browser lock is stronger but needs Reload browsers after turning off.", 72),
-                ("STATUS & PERMISSIONS", &warn_body, 72),
-            ];
-            let mut ry = body.top + 48;
+            let cards: [(&str, &str, i32); 3] = if tight {
+                [
+                    ("HOW BLOCKING WORKS", "Closes selected apps & sites. Multi-tab work windows stay open.", 44),
+                    ("EXTRA IP & BROWSER", "Leave Extra IP off if sites slow down. Strict needs Reload browsers.", 44),
+                    ("STATUS & PERMISSIONS", &warn_body, 44),
+                ]
+            } else {
+                [
+                    ("HOW BLOCKING WORKS", "Closes selected apps and blocks selected websites and their notifications while on. Multi-tab work windows stay open.", 68),
+                    ("EXTRA IP & BROWSER OPTIONS", "Leave Extra IP off if normal sites slow down. Strict browser lock is stronger but needs Reload browsers after turning off.", 72),
+                    ("STATUS & PERMISSIONS", &warn_body, 72),
+                ]
+            };
+            let gap = if tight { 4 } else { 7 };
+            let mut ry = body.top + btn_h + if tight { 6 } else { 8 };
+            let max_ry = body.bottom - 24;
             for (h_txt, b_txt, ch) in cards {
-                let cr = r(body.left, ry, body.right, ry + ch);
+                if ry + 38 > max_ry {
+                    break;
+                }
+                let use_h = ch.min(max_ry - ry);
+                let cr = r(body.left, ry, body.right, ry + use_h);
                 c.draw_glass_card(cr, 9.0, COL_INSET_TOP, COL_INSET_TOP, COL_BORDER, false);
-                c.draw_text(fonts.f_bold, COL_EMERALD, r(cr.left + 10, cr.top + 5, cr.right - 10, cr.top + 21), h_txt, 0, 1, true);
-                c.draw_text(fonts.f_small, COL_MUTED, r(cr.left + 10, cr.top + 22, cr.right - 10, cr.bottom - 5), b_txt, 0, 0, false);
-                ry += ch + 7;
+                c.draw_text(fonts.f_bold, COL_EMERALD, r(cr.left + 10, cr.top + if tight { 3 } else { 5 }, cr.right - 10, cr.top + if tight { 17 } else { 21 }), h_txt, 0, 1, true);
+                c.draw_text(fonts.f_small, COL_MUTED, r(cr.left + 10, cr.top + if tight { 18 } else { 22 }, cr.right - 10, cr.bottom - if tight { 3 } else { 5 }), b_txt, 0, 0, false);
+                ry += use_h + gap;
             }
             let st_txt = if stale {
-                "Leftover blocking settings found — click Turn off all blocking below to repair."
+                if tight { "Leftover settings found — click Turn off all blocking." } else { "Leftover blocking settings found — click Turn off all blocking below to repair." }
             } else if is_partial {
                 "Some layers reported warnings — click Turn off all blocking or retry."
             } else if locked {
                 "Blocking is currently on. Click Turn off all blocking to restore normal access."
+            } else if tight {
+                "Clean — no leftover blocking settings."
             } else {
                 "Everything looks clean. No leftover blocking settings detected."
             };
             let st_col = if stale || is_partial || locked { COL_AMBER } else { COL_EMERALD };
-            c.draw_text(fonts.f_small, st_col, r(body.left + 4, ry + 2, body.right - 4, body.bottom), st_txt, 0, 0, false);
+            c.draw_text(fonts.f_small, st_col, r(body.left + 4, ry + 1, body.right - 4, body.bottom - 2), st_txt, 0, 0, false);
         }
     }
 
