@@ -57,6 +57,72 @@ pub fn scan_open_browser_windows_fast(rules: &DomainRuleSet) -> Vec<BrowserWindo
     scan_open_browser_windows_with_timeout(rules, UIA_WATCHDOG_TIMEOUT_MS)
 }
 
+pub fn is_excluded_non_browser_exe(bn_lc: &str) -> bool {
+    matches!(
+        bn_lc,
+        "antigravity.exe"
+            | "code.exe"
+            | "cursor.exe"
+            | "windsurf.exe"
+            | "msedgewebview2.exe"
+            | "discord.exe"
+            | "slack.exe"
+            | "spotify.exe"
+            | "teams.exe"
+            | "ms-teams.exe"
+            | "notion.exe"
+            | "obsidian.exe"
+            | "figma.exe"
+            | "postman.exe"
+            | "steamwebhelper.exe"
+            | "whatsapp.exe"
+            | "whatsapp.root.exe"
+            | "telegram.exe"
+            | "flock.exe"
+            | "flock-shield-proto.exe"
+            | "flock-shield-test.exe"
+    )
+}
+
+pub fn is_known_browser_exe(bn_lc: &str) -> bool {
+    matches!(
+        bn_lc,
+        "chrome.exe"
+            | "msedge.exe"
+            | "brave.exe"
+            | "firefox.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "chrome_proxy.exe"
+            | "msedge_proxy.exe"
+            | "tor.exe"
+            | "librewolf.exe"
+            | "waterfox.exe"
+            | "floorp.exe"
+            | "zen.exe"
+            | "arc.exe"
+            | "chromium.exe"
+    )
+}
+
+/// Ensures Electron/IDE/Store hosts (all sharing `Chrome_WidgetWin_1`) are never closed as browser tabs.
+pub fn is_confirmed_browser_window(s: &BrowserWindowScan) -> bool {
+    if s.class_name == "ApplicationFrameWindow" {
+        return false;
+    }
+    let bn_lc = s.process_name.to_ascii_lowercase();
+    if is_excluded_non_browser_exe(&bn_lc) {
+        return false;
+    }
+    if s.class_name.starts_with("FlockProtoBrowser") || s.class_name == "MozillaWindowClass" {
+        return true;
+    }
+    if is_known_browser_exe(&bn_lc) {
+        return true;
+    }
+    s.active_url.is_some() || !s.tab_titles.is_empty()
+}
+
 fn scan_open_browser_windows_with_timeout(
     rules: &DomainRuleSet,
     uia_timeout_ms: u32,
@@ -112,27 +178,33 @@ fn scan_open_browser_windows_with_timeout(
         let co_hr = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED);
         let uia = create_uia(uia_timeout_ms);
         for (hwnd, pid, process_name, full_path, class_name, window_title) in acc.windows {
-            let (active_url, tab_titles) = if class_name != "ApplicationFrameWindow" {
-                if let Some(u) = uia {
-                    inspect_window_uia(u, hwnd)
-                } else {
-                    (None, Vec::new())
-                }
+            let bn_lc = process_name.to_ascii_lowercase();
+            if class_name == "ApplicationFrameWindow" || is_excluded_non_browser_exe(&bn_lc) {
+                continue;
+            }
+            let (active_url, tab_titles) = if let Some(u) = uia {
+                inspect_window_uia(u, hwnd)
             } else {
                 (None, Vec::new())
             };
 
             let mut matched = Vec::new();
+            let mut url_checked_host = false;
             if let Some(ref url) = active_url {
-                if rules.matches_url_or_title(url) {
+                if crate::shield::domain_hash::normalize_host(url).is_some() {
+                    url_checked_host = true;
+                }
+                if rules.matches_url_only(url) {
                     matched.push(format!("URL:{url}"));
                 }
             }
-            if rules.matches_url_or_title(&window_title) {
+            // Only fall back to window_title when we do NOT have a parseable active URL host,
+            // so e.g. a Google search page titled "Instagram - Google Search" is never killed.
+            if !url_checked_host && rules.matches_title_anchored(&window_title) {
                 matched.push(format!("Title:{window_title}"));
             }
             for t in &tab_titles {
-                if rules.matches_url_or_title(t) {
+                if rules.matches_title_anchored(t) {
                     matched.push(format!("Tab:{t}"));
                 }
             }
@@ -185,7 +257,7 @@ pub fn close_matching_browser_windows(scans: &[BrowserWindowScan]) -> usize {
     let self_pid = std::process::id();
     let mut closed = 0usize;
     for s in scans {
-        if s.pid == self_pid || s.matched_rules.is_empty() {
+        if s.pid == self_pid || s.matched_rules.is_empty() || !is_confirmed_browser_window(s) {
             continue;
         }
         let active_hit = s
@@ -219,17 +291,7 @@ pub fn detect_extra_browser_paths(self_exe: &Path, scans: &[BrowserWindowScan]) 
             continue;
         }
         let bn_lc = s.process_name.to_ascii_lowercase();
-        if matches!(
-            bn_lc.as_str(),
-            "antigravity.exe"
-                | "code.exe"
-                | "cursor.exe"
-                | "windsurf.exe"
-                | "msedgewebview2.exe"
-                | "flock.exe"
-                | "flock-shield-proto.exe"
-                | "flock-shield-test.exe"
-        ) {
+        if is_excluded_non_browser_exe(&bn_lc) {
             continue;
         }
         if s.full_path.to_ascii_lowercase() == self_lc {
@@ -238,18 +300,7 @@ pub fn detect_extra_browser_paths(self_exe: &Path, scans: &[BrowserWindowScan]) 
         let looks_like_browser = s.class_name == "MozillaWindowClass"
             || s.active_url.is_some()
             || !s.tab_titles.is_empty()
-            || matches!(
-                bn_lc.as_str(),
-                "chrome.exe"
-                    | "msedge.exe"
-                    | "brave.exe"
-                    | "firefox.exe"
-                    | "opera.exe"
-                    | "vivaldi.exe"
-                    | "chrome_proxy.exe"
-                    | "msedge_proxy.exe"
-                    | "tor.exe"
-            );
+            || is_known_browser_exe(&bn_lc);
         if looks_like_browser {
             let pb = PathBuf::from(&s.full_path);
             if pb.is_file() && !out.iter().any(|x: &PathBuf| x == &pb) {
@@ -461,4 +512,37 @@ unsafe fn inspect_window_uia(uia: *mut c_void, hwnd: HWND) -> (Option<String>, V
 
     com_release(root);
     (url_out, tab_titles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_scan(proc_name: &str, class_name: &str, url: Option<&str>, tabs: &[&str]) -> BrowserWindowScan {
+        BrowserWindowScan {
+            hwnd_val: 0,
+            pid: 99999,
+            process_name: proc_name.into(),
+            full_path: String::new(),
+            class_name: class_name.into(),
+            window_title: "Instagram".into(),
+            active_url: url.map(str::to_string),
+            tab_titles: tabs.iter().map(|t| (*t).to_string()).collect(),
+            matched_rules: vec!["Title:Instagram".into()],
+        }
+    }
+
+    #[test]
+    fn electron_and_ide_windows_are_never_treated_as_browsers() {
+        assert!(!is_confirmed_browser_window(&mk_scan("Code.exe", "Chrome_WidgetWin_1", None, &[])));
+        assert!(!is_confirmed_browser_window(&mk_scan("Antigravity.exe", "Chrome_WidgetWin_1", None, &[])));
+        assert!(!is_confirmed_browser_window(&mk_scan("Discord.exe", "Chrome_WidgetWin_1", None, &[])));
+        assert!(!is_confirmed_browser_window(&mk_scan("Spotify.exe", "Chrome_WidgetWin_1", None, &[])));
+        assert!(!is_confirmed_browser_window(&mk_scan("random_electron.exe", "Chrome_WidgetWin_1", None, &[])));
+        assert!(!is_confirmed_browser_window(&mk_scan("ApplicationFrameHost.exe", "ApplicationFrameWindow", None, &[])));
+        assert!(is_confirmed_browser_window(&mk_scan("chrome.exe", "Chrome_WidgetWin_1", None, &[])));
+        assert!(is_confirmed_browser_window(&mk_scan("msedge.exe", "Chrome_WidgetWin_1", Some("https://instagram.com"), &[])));
+        assert!(is_confirmed_browser_window(&mk_scan("custombrowser.exe", "Chrome_WidgetWin_1", None, &["Tab 1"])));
+        assert!(is_confirmed_browser_window(&mk_scan("firefox.exe", "MozillaWindowClass", None, &[])));
+    }
 }

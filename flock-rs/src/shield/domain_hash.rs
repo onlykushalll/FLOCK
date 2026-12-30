@@ -15,13 +15,102 @@ pub struct SiteRuleDisplay {
 pub struct DomainRuleSet {
     pub salt: [u8; 32],
     pub hashes: HashSet<[u8; 32]>,
-    pub title_hints_lower: Vec<String>,
+    pub title_suffixes_lower: Vec<String>,
+}
+
+/// Anchored end-of-title suffixes derived strictly at runtime from known preset domains.
+/// Stored `title_hints` from config files and custom user domains are intentionally ignored
+/// so substrings like `"open"` (from `open.spotify.com`) or `" / x"` can never kill unrelated tabs.
+pub fn preset_title_suffixes(domain: &str) -> &'static [&'static str] {
+    match domain.trim().trim_end_matches('.').trim_start_matches("www.").to_ascii_lowercase().as_str() {
+        "instagram.com" | "threads.net" => &["instagram", "threads"],
+        "snapchat.com" | "snap.com" => &["snapchat"],
+        "web.whatsapp.com" | "whatsapp.com" => &["whatsapp"],
+        "x.com" | "twitter.com" => &["twitter", "x"],
+        "tiktok.com" => &["tiktok"],
+        "facebook.com" | "messenger.com" => &["facebook", "messenger"],
+        "reddit.com" => &["reddit"],
+        "youtube.com" | "youtu.be" => &["youtube"],
+        "discord.com" | "discordapp.com" => &["discord"],
+        "web.telegram.org" | "telegram.org" => &["telegram"],
+        _ => &[],
+    }
+}
+
+pub const GENERIC_SUBDOMAIN_LABELS: &[&str] = &[
+    "www", "web", "app", "apps", "m", "mobile", "my", "mail", "docs", "login", "signin",
+    "account", "accounts", "auth", "chat", "music", "store", "shop", "open", "home",
+    "live", "portal", "cloud", "media", "play", "watch", "feed", "studio", "drive",
+    "api", "cdn", "news",
+];
+
+fn strip_browser_chrome_suffix(raw: &str) -> &str {
+    const CHROME_SUFFIXES: &[&str] = &[
+        " - google chrome",
+        " – google chrome",
+        " — google chrome",
+        " - microsoft edge",
+        " – microsoft edge",
+        " — microsoft edge",
+        " - brave",
+        " – brave",
+        " — brave",
+        " - mozilla firefox",
+        " – mozilla firefox",
+        " — mozilla firefox",
+        " - opera",
+        " – opera",
+        " — opera",
+        " - vivaldi",
+        " – vivaldi",
+        " — vivaldi",
+        " - chromium",
+        " – chromium",
+        " — chromium",
+        " - arc",
+        " – arc",
+        " — arc",
+        " - incognito",
+        " - inprivate",
+    ];
+    let mut cur = raw.trim();
+    loop {
+        let low = cur.to_ascii_lowercase();
+        let mut stripped = false;
+        for suf in CHROME_SUFFIXES {
+            if low.ends_with(suf) && cur.len() >= suf.len() {
+                let keep = cur.len() - suf.len();
+                if cur.is_char_boundary(keep) {
+                    cur = cur[..keep].trim();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    cur
+}
+
+fn strip_unread_badge_prefix(raw: &str) -> &str {
+    let s = raw.trim_start();
+    if let Some(rest) = s.strip_prefix('(') {
+        if let Some(end) = rest.find(')') {
+            let inside = &rest[..end];
+            if !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_digit() || b == b'+') {
+                return rest[end + 1..].trim_start();
+            }
+        }
+    }
+    s
 }
 
 impl DomainRuleSet {
     pub fn from_rules(salt: [u8; 32], rules: &[SiteRuleDisplay]) -> Self {
         let mut hashes = HashSet::new();
-        let mut hints = Vec::new();
+        let mut suffixes = Vec::new();
         for host in expand_site_hosts(rules) {
             hashes.insert(hash_host(&salt, &host));
         }
@@ -31,18 +120,17 @@ impl DomainRuleSet {
             }
             if let Some(norm) = normalize_host(&r.domain) {
                 hashes.insert(hash_host(&salt, &norm));
-            }
-            for h in &r.title_hints {
-                let lc = h.trim().to_ascii_lowercase();
-                if !lc.is_empty() && !hints.contains(&lc) {
-                    hints.push(lc);
+                for &suf in preset_title_suffixes(&norm) {
+                    if !suffixes.iter().any(|x: &String| x == suf) {
+                        suffixes.push(suf.to_string());
+                    }
                 }
             }
         }
         Self {
             salt,
             hashes,
-            title_hints_lower: hints,
+            title_suffixes_lower: suffixes,
         }
     }
 
@@ -66,18 +154,64 @@ impl DomainRuleSet {
         false
     }
 
+    /// Matches strictly by parsed host — never substring-matches URLs or paths.
+    pub fn matches_url_only(&self, url_or_text: &str) -> bool {
+        let trimmed = url_or_text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        extract_host_from_input(trimmed)
+            .is_some_and(|host| self.matches_host(&host))
+    }
+
+    /// Matches browser window/tab titles strictly against anchored preset end-of-title suffixes.
+    pub fn matches_title_anchored(&self, raw_title: &str) -> bool {
+        let trimmed = strip_browser_chrome_suffix(raw_title);
+        let core = strip_unread_badge_prefix(trimmed).trim().to_ascii_lowercase();
+        if core.is_empty() {
+            return false;
+        }
+        const SEPS: [&str; 6] = [" - ", " – ", " — ", " | ", " / ", " · "];
+        const X_PREFIXES: [&str; 8] = [
+            "home / x",
+            "explore / x",
+            "notifications / x",
+            "messages / x",
+            "bookmarks / x",
+            "profile / x",
+            "search / x",
+            "settings / x",
+        ];
+        for suf in &self.title_suffixes_lower {
+            if core == *suf {
+                return true;
+            }
+            if suf == "x" {
+                if X_PREFIXES.iter().any(|p| core == *p) || core.ends_with(") / x") {
+                    return true;
+                }
+                continue;
+            }
+            for sep in SEPS {
+                if let Some(prefix) = core.strip_suffix(suf.as_str()) {
+                    if prefix.ends_with(sep) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn matches_url_or_title(&self, url_or_text: &str) -> bool {
         let trimmed = url_or_text.trim();
         if trimmed.is_empty() {
             return false;
         }
         if let Some(host) = extract_host_from_input(trimmed) {
-            if self.matches_host(&host) {
-                return true;
-            }
+            return self.matches_host(&host);
         }
-        let lc = trimmed.to_ascii_lowercase();
-        self.title_hints_lower.iter().any(|h| lc.contains(h.as_str()))
+        self.matches_title_anchored(trimmed)
     }
 
     /// Exports only salted SHA-256 digests (`0` plaintext domain strings on disk).
@@ -392,61 +526,61 @@ pub fn sample_preset_sites() -> Vec<SiteRuleDisplay> {
         SiteRuleDisplay {
             label: "Instagram".into(),
             domain: "instagram.com".into(),
-            title_hints: vec!["instagram".into(), "threads.net".into()],
+            title_hints: vec![],
             enabled: true,
         },
         SiteRuleDisplay {
             label: "Snapchat".into(),
             domain: "snapchat.com".into(),
-            title_hints: vec!["snapchat".into(), "snap.com".into()],
+            title_hints: vec![],
             enabled: true,
         },
         SiteRuleDisplay {
             label: "WhatsApp Web".into(),
             domain: "web.whatsapp.com".into(),
-            title_hints: vec!["whatsapp".into()],
+            title_hints: vec![],
             enabled: true,
         },
         SiteRuleDisplay {
             label: "X / Twitter".into(),
             domain: "x.com".into(),
-            title_hints: vec![" / x".into(), "twitter.com".into()],
+            title_hints: vec![],
             enabled: true,
         },
         SiteRuleDisplay {
             label: "TikTok".into(),
             domain: "tiktok.com".into(),
-            title_hints: vec!["tiktok".into()],
+            title_hints: vec![],
             enabled: false,
         },
         SiteRuleDisplay {
             label: "Facebook / Messenger".into(),
             domain: "facebook.com".into(),
-            title_hints: vec!["facebook".into(), "messenger".into()],
+            title_hints: vec![],
             enabled: false,
         },
         SiteRuleDisplay {
             label: "Reddit".into(),
             domain: "reddit.com".into(),
-            title_hints: vec!["reddit".into()],
+            title_hints: vec![],
             enabled: false,
         },
         SiteRuleDisplay {
             label: "YouTube".into(),
             domain: "youtube.com".into(),
-            title_hints: vec!["youtube".into(), "youtu.be".into()],
+            title_hints: vec![],
             enabled: false,
         },
         SiteRuleDisplay {
             label: "Discord Web".into(),
             domain: "discord.com".into(),
-            title_hints: vec!["discord".into()],
+            title_hints: vec![],
             enabled: false,
         },
         SiteRuleDisplay {
             label: "Telegram Web".into(),
             domain: "web.telegram.org".into(),
-            title_hints: vec!["telegram".into()],
+            title_hints: vec![],
             enabled: false,
         },
     ]
@@ -520,5 +654,48 @@ mod tests {
         assert!(!expanded.iter().any(|d| d.contains("localhost")));
         assert!(!expanded.iter().any(|d| d.contains("windowsupdate")));
         assert!(expanded.iter().any(|d| d == "example.com"));
+    }
+
+    #[test]
+    fn runtime_hints_prevent_open_substring_and_url_false_positives() {
+        let rules = vec![
+            SiteRuleDisplay {
+                label: "Open".into(),
+                domain: "open.spotify.com".into(),
+                title_hints: vec!["open".into()],
+                enabled: true,
+            },
+            SiteRuleDisplay {
+                label: "X / Twitter".into(),
+                domain: "x.com".into(),
+                title_hints: vec![" / x".into()],
+                enabled: true,
+            },
+            SiteRuleDisplay {
+                label: "Facebook".into(),
+                domain: "facebook.com".into(),
+                title_hints: vec!["facebook".into()],
+                enabled: true,
+            },
+        ];
+        let set = DomainRuleSet::from_rules([7u8; 32], &rules);
+        // Host matching still blocks open.spotify.com & x.com URLs
+        assert!(set.matches_url_only("https://open.spotify.com/track/123"));
+        assert!(set.matches_url_only("https://x.com/home"));
+        // Unrelated URLs and titles must NOT match
+        assert!(!set.matches_url_only("https://openai.com/research"));
+        assert!(!set.matches_url_or_title("https://openai.com/research"));
+        assert!(!set.matches_title_anchored("Open source - Google Chrome"));
+        assert!(!set.matches_title_anchored("OpenAI - Google Chrome"));
+        assert!(!set.matches_title_anchored("How to delete facebook - Google Chrome"));
+        assert!(!set.matches_title_anchored("Algebra A / X - Google Chrome"));
+        // Real anchored preset titles DO match
+        assert!(set.matches_title_anchored("(3) Facebook - Google Chrome"));
+        assert!(set.matches_title_anchored("Notifications - Facebook - Microsoft Edge"));
+        assert!(set.matches_title_anchored("Home / X - Google Chrome"));
+        assert!(set.matches_title_anchored("Jane (@jane) / X - Brave"));
+        assert!(set.matches_title_anchored("X"));
+        // Custom domain gets NO title killing (network blocking handles it)
+        assert!(!set.matches_title_anchored("Spotify - Google Chrome"));
     }
 }
