@@ -630,6 +630,7 @@ impl AppState {
         self.pending_sync_shield_lock = false;
         self.pending_sync_shield_unlock = false;
         self.pending_lock_all = false;
+        self.shield.clear_transient_scans();
         self.folder_mode_cache.clear();
         if self.hotkey_modal {
             self.hotkey_modal = false;
@@ -1745,6 +1746,7 @@ fn show_main_window(st: &mut AppState, reason: &str) {
 }
 
 fn hide_or_destroy_ui_window(st: &mut AppState) {
+    st.shield.clear_transient_scans();
     if !st.ui_hwnd.is_null() {
         let h = st.ui_hwnd;
         st.ui_hwnd = ptr::null_mut();
@@ -1972,7 +1974,7 @@ fn on_timer_tick(st: &mut AppState) {
                     }
                 },
                 BgShieldOutcome::Reloaded(_)
-                | BgShieldOutcome::Scanned(_)
+                | BgShieldOutcome::Scanned { .. }
                 | BgShieldOutcome::AppsDetected(_) => {}
             }
         }
@@ -2714,6 +2716,9 @@ fn handle_action(st: &mut AppState, act: Action) {
         }
         Action::SelectTab(t) => {
             st.tab = t;
+            if t != Tab::Shield {
+                st.shield.clear_transient_scans();
+            }
             st.show_about = false;
             st.confirm_unlock_dirs = false;
             st.confirm_unlock_files = false;

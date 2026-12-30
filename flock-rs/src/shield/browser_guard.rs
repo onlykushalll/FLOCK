@@ -123,6 +123,10 @@ pub fn is_confirmed_browser_window(s: &BrowserWindowScan) -> bool {
     s.active_url.is_some() || !s.tab_titles.is_empty()
 }
 
+fn should_check_tab_titles(url_checked_host: bool, tab_count: usize) -> bool {
+    !(url_checked_host && tab_count <= 1)
+}
+
 fn scan_open_browser_windows_with_timeout(
     rules: &DomainRuleSet,
     uia_timeout_ms: u32,
@@ -198,14 +202,16 @@ fn scan_open_browser_windows_with_timeout(
                     matched.push(format!("URL:{url}"));
                 }
             }
-            // Only fall back to window_title when we do NOT have a parseable active URL host,
-            // so e.g. a Google search page titled "Instagram - Google Search" is never killed.
+            // Only fall back to window_title / single-tab title when we do NOT have a parseable
+            // active URL host, so e.g. an article titled "... - Reddit" on another site is never killed.
             if !url_checked_host && rules.matches_title_anchored(&window_title) {
                 matched.push(format!("Title:{window_title}"));
             }
-            for t in &tab_titles {
-                if rules.matches_title_anchored(t) {
-                    matched.push(format!("Tab:{t}"));
+            if should_check_tab_titles(url_checked_host, tab_titles.len()) {
+                for t in &tab_titles {
+                    if rules.matches_title_anchored(t) {
+                        matched.push(format!("Tab:{t}"));
+                    }
                 }
             }
 
@@ -544,5 +550,34 @@ mod tests {
         assert!(is_confirmed_browser_window(&mk_scan("msedge.exe", "Chrome_WidgetWin_1", Some("https://instagram.com"), &[])));
         assert!(is_confirmed_browser_window(&mk_scan("custombrowser.exe", "Chrome_WidgetWin_1", None, &["Tab 1"])));
         assert!(is_confirmed_browser_window(&mk_scan("firefox.exe", "MozillaWindowClass", None, &[])));
+    }
+
+    #[test]
+    fn single_tab_verified_url_gates_title_match() {
+        let rules = crate::shield::domain_hash::DomainRuleSet::from_rules(
+            [9u8; 32],
+            &[crate::shield::domain_hash::SiteRuleDisplay {
+                label: "Reddit".into(),
+                domain: "reddit.com".into(),
+                title_hints: vec![],
+                enabled: true,
+            }],
+        );
+        // Active URL is a benign host while single tab title ends with " - Reddit" -> NOT matched
+        let url = "https://example.com/blog/why-reddit-matters";
+        let url_checked_host = crate::shield::domain_hash::normalize_host(url).is_some();
+        let tab_titles = vec!["Discussion - Reddit".to_string()];
+        let mut matched = Vec::new();
+        if rules.matches_url_only(url) {
+            matched.push("URL");
+        }
+        if should_check_tab_titles(url_checked_host, tab_titles.len()) {
+            for t in &tab_titles {
+                if rules.matches_title_anchored(t) {
+                    matched.push("Tab");
+                }
+            }
+        }
+        assert!(matched.is_empty());
     }
 }

@@ -2,7 +2,7 @@ use crate::defense::{is_system_low_memory, lower_worker_thread_priority};
 use crate::gfx::{
     argb, format_eta_compact, wide, Canvas, FontPack, COL_AMBER, COL_AMBER_BORDER, COL_AMBER_GLOW,
     COL_BORDER, COL_BORDER_STRONG, COL_CARD_BOT, COL_CARD_TOP, COL_DIM, COL_EMERALD, COL_EMERALD_FILL_TOP, COL_EMERALD_GLOW,
-    COL_INSET_TOP, COL_MUTED, COL_ROSE, COL_ROSE_GLOW, COL_SEALED_GLOW, COL_SKY,
+    COL_INSET_TOP, COL_MUTED, COL_ROSE, COL_ROSE_GLOW, COL_SEALED_GLOW, COL_SEALED_INK, COL_SKY,
     COL_TEXT, COL_WHITE,
 };
 use crate::legacy::{available_phys_ram_bytes, HotkeyConfig};
@@ -65,6 +65,8 @@ pub enum ShieldAction {
     ToggleAddSiteInput,
     SubmitAddSite,
     ScanBrowsers,
+    BlockDetectedWindow(usize),
+    DismissDetectedWindows,
     ToggleStrictIpBlock,
     ToggleStrictBrowserPolicy,
     TriggerPinSetupOrClear,
@@ -102,9 +104,19 @@ pub enum ShieldPhase {
     NeedsRepair,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedOpenWindow {
+    pub host: String,
+    pub process_name: String,
+    pub already_blocked: bool,
+}
+
 pub enum BgShieldOutcome {
     Reloaded(Result<String, String>),
-    Scanned(String),
+    Scanned {
+        summary: String,
+        windows: Vec<DetectedOpenWindow>,
+    },
     AppsDetected(Vec<AppRuleDisplay>),
     Unlocked(Result<String, String>),
     Locked(Result<(String, Vec<String>), String>),
@@ -133,6 +145,7 @@ pub struct ShieldState {
     pin_lockout_until: Option<Instant>,
     bg_result: Arc<Mutex<Option<BgShieldOutcome>>>,
     pub domain_salt: [u8; 32],
+    pub detected_windows: Vec<DetectedOpenWindow>,
     pub last_scan_summary: String,
     pub status_line: String,
     pub status_is_err: bool,
@@ -219,6 +232,7 @@ impl ShieldState {
             pin_lockout_until: None,
             bg_result: Arc::new(Mutex::new(None)),
             domain_salt,
+            detected_windows: Vec::new(),
             last_scan_summary: "Click 'Scan Tabs' to inspect open browser windows.".into(),
             status_line,
             status_is_err,
@@ -358,6 +372,11 @@ impl ShieldState {
         self.prev_non_busy_phase = self.phase;
     }
 
+    pub fn clear_transient_scans(&mut self) {
+        self.detected_windows.clear();
+        self.last_scan_summary.clear();
+    }
+
     pub fn sync_cfg(&self) {
         if let Ok(mut g) = self.watch_cfg.lock() {
             g.apps = self.apps.clone();
@@ -494,8 +513,9 @@ impl ShieldState {
                     self.status_is_err = true;
                 }
             },
-            BgShieldOutcome::Scanned(summary) => {
+            BgShieldOutcome::Scanned { summary, windows } => {
                 self.last_scan_summary = summary.clone();
+                self.detected_windows = windows.clone();
                 self.status_line = summary.clone();
                 self.status_is_err = false;
             }
@@ -567,6 +587,7 @@ impl ShieldState {
                     self.pin_mode = None;
                     self.pin_input.zeroize();
                     self.pin_pending_new.zeroize();
+                    self.clear_transient_scans();
                     if queued != Some(ShieldOp::Unlock) {
                         self.start_watchdog();
                     }
@@ -1018,6 +1039,9 @@ fn pick_exe_file(hwnd: HWND) -> Option<PathBuf> {
 pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction) -> bool {
     match act {
         ShieldAction::SwitchSubTab(tb) => {
+            if tb != ShieldSubTab::Websites {
+                st.clear_transient_scans();
+            }
             st.subtab = tb;
             st.adding_site = false;
         }
@@ -1193,6 +1217,7 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
                 return false;
             }
             let active: Vec<SiteRuleDisplay> = st.sites.iter().filter(|s| s.enabled).cloned().collect();
+            let all_sites: Vec<SiteRuleDisplay> = st.sites.clone();
             let salt = st.domain_salt;
             let slot = st.bg_result.clone();
             st.begin_bg(None);
@@ -1202,19 +1227,84 @@ pub fn handle_shield_action(st: &mut ShieldState, hwnd: HWND, act: ShieldAction)
                 let rules = DomainRuleSet::from_rules(salt, &active);
                 let scans = scan_open_browser_windows(&rules);
                 let hits = scans.iter().filter(|s| !s.matched_rules.is_empty()).count();
-                let first = scans
-                    .first()
-                    .map(|s| format!("{} ({})", s.process_name, s.active_url.as_deref().unwrap_or("-")))
-                    .unwrap_or_else(|| "none".into());
-                let summary = format!(
-                    "Scanned {} window(s) · {} match(es) · first: {first}",
-                    scans.len(),
-                    hits
-                );
+                // Extract ONLY verified active-URL hosts (never guess from background tab titles)
+                // and keep them strictly in memory (never written to logs or disk).
+                let mut windows: Vec<DetectedOpenWindow> = Vec::new();
+                for s in &scans {
+                    let Some(ref raw_url) = s.active_url else {
+                        continue;
+                    };
+                    let Some(host) = normalize_host(raw_url) else {
+                        continue;
+                    };
+                    if !is_valid_hosts_sinkhole_domain(&host) {
+                        continue;
+                    }
+                    if windows.iter().any(|w| w.host.eq_ignore_ascii_case(&host)) {
+                        continue;
+                    }
+                    let already_blocked = all_sites
+                        .iter()
+                        .any(|r| r.enabled && r.domain.eq_ignore_ascii_case(&host));
+                    windows.push(DetectedOpenWindow {
+                        host,
+                        process_name: s.process_name.clone(),
+                        already_blocked,
+                    });
+                }
+                let summary = if windows.is_empty() {
+                    format!("Scanned {} window(s) · no blockable active URLs", scans.len())
+                } else {
+                    format!(
+                        "Found {} active site(s) across {} window(s) · {} matched",
+                        windows.len(),
+                        scans.len(),
+                        hits
+                    )
+                };
                 if let Ok(mut g) = slot.lock() {
-                    *g = Some(BgShieldOutcome::Scanned(summary));
+                    *g = Some(BgShieldOutcome::Scanned { summary, windows });
                 }
             });
+        }
+        ShieldAction::BlockDetectedWindow(idx) => {
+            if st.is_locked() || st.is_locking() {
+                st.status_line = "Unlock blocking before adding sites".into();
+                st.status_is_err = true;
+                return false;
+            }
+            let Some(host) = st.detected_windows.get(idx).map(|w| w.host.clone()) else {
+                return false;
+            };
+            let Some(clean) = normalize_host(&host) else {
+                st.status_line = "Invalid hostname".into();
+                st.status_is_err = true;
+                return false;
+            };
+            if !is_valid_hosts_sinkhole_domain(&clean) {
+                st.status_line = "Reserved or protected host cannot be blocked".into();
+                st.status_is_err = true;
+                return false;
+            }
+            if let Some(existing) = st.sites.iter_mut().find(|s| s.domain.eq_ignore_ascii_case(&clean)) {
+                existing.enabled = true;
+            } else {
+                st.sites.push(SiteRuleDisplay {
+                    label: crate::shield::domain_hash::clean_site_display_label(&clean),
+                    domain: clean.clone(),
+                    title_hints: vec![],
+                    enabled: true,
+                });
+            }
+            if let Some(w) = st.detected_windows.get_mut(idx) {
+                w.already_blocked = true;
+            }
+            st.sync_cfg();
+            st.status_line = format!("Blocked exact host {clean}");
+            st.status_is_err = false;
+        }
+        ShieldAction::DismissDetectedWindows => {
+            st.clear_transient_scans();
         }
         ShieldAction::ToggleStrictIpBlock => {
             if st.is_locked() || st.is_locking() {
@@ -1604,6 +1694,44 @@ pub fn paint_shield_tab(
                 c.draw_text(fonts.f_small, COL_WHITE, save_rc, "Add", 1, 1, true);
                 hits.push((save_rc, ShieldAction::SubmitAddSite));
                 ry += 38;
+            }
+
+            if !locked && !st.detected_windows.is_empty() {
+                let list_bot_est = body.bottom - 22;
+                let max_pick = if list_bot_est - ry > 210 { 2 } else { 1 };
+                let show_n = st.detected_windows.len().min(max_pick);
+                let hdr_rc = r(body.left + 2, ry, body.right - 60, ry + 16);
+                c.draw_text(
+                    fonts.f_small,
+                    COL_SEALED_INK,
+                    hdr_rc,
+                    "OPEN BROWSER WINDOWS (in memory only)",
+                    0,
+                    1,
+                    true,
+                );
+                let clr_rc = r(body.right - 56, ry, body.right, ry + 16);
+                c.draw_text(fonts.f_small, COL_DIM, clr_rc, "Clear", 2, 1, true);
+                hits.push((clr_rc, ShieldAction::DismissDetectedWindows));
+                ry += 18;
+                for i in 0..show_n {
+                    let dw = &st.detected_windows[i];
+                    let row = r(body.left, ry, body.right, ry + 30);
+                    c.draw_glass_card(row, 7.0, COL_SEALED_GLOW, COL_INSET_TOP, COL_SKY, false);
+                    let app_lbl = dw.process_name.trim_end_matches(".exe");
+                    let txt = format!("{} · {app_lbl}", dw.host);
+                    c.draw_text(fonts.f_small, COL_TEXT, r(row.left + 8, row.top, row.right - 88, row.bottom), &txt, 0, 1, true);
+                    if dw.already_blocked {
+                        c.draw_text(fonts.f_small, COL_EMERALD, r(row.right - 82, row.top, row.right - 8, row.bottom), "Blocked", 2, 1, true);
+                    } else {
+                        let b_rc = r(row.right - 84, row.top + 4, row.right - 5, row.bottom - 4);
+                        c.draw_glass_card(b_rc, 6.0, COL_EMERALD_FILL_TOP, COL_EMERALD, COL_EMERALD, false);
+                        c.draw_text(fonts.f_small, COL_WHITE, b_rc, "Block site", 1, 1, true);
+                        hits.push((b_rc, ShieldAction::BlockDetectedWindow(i)));
+                    }
+                    ry += 34;
+                }
+                ry += 2;
             }
 
             let list_bot = body.bottom - 22;

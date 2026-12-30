@@ -496,6 +496,12 @@ pub fn is_valid_hosts_sinkhole_domain(raw: &str) -> bool {
         || s.ends_with(".windowsupdate.com")
         || s == "update.microsoft.com"
         || s.ends_with(".update.microsoft.com")
+        || s == "remotedesktop.google.com"
+        || s.ends_with(".remotedesktop.google.com")
+        || s == "msftconnecttest.com"
+        || s.ends_with(".msftconnecttest.com")
+        || s == "msftncsi.com"
+        || s.ends_with(".msftncsi.com")
     {
         return false;
     }
@@ -714,5 +720,9 @@ mod tests {
         assert!(set.matches_title_anchored("X"));
         // Custom domain gets NO title killing (network blocking handles it)
         assert!(!set.matches_title_anchored("Spotify - Google Chrome"));
+        // Protected remote-desktop / connectivity hosts must never be sinkholed
+        assert!(!is_valid_hosts_sinkhole_domain("remotedesktop.google.com"));
+        assert!(!is_valid_hosts_sinkhole_domain("msftconnecttest.com"));
+        assert!(!is_valid_hosts_sinkhole_domain("www.msftncsi.com"));
     }
 }
