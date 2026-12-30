@@ -1,6 +1,7 @@
 ﻿use crate::shield::app_guard::{run_cmd_timeout, system_exe_path, wide, AppRuleDisplay};
 use crate::shield::domain_hash::{
     expand_hosts_sinkhole_domains, is_valid_hosts_sinkhole_domain, to_hex, SiteRuleDisplay,
+    GENERIC_SUBDOMAIN_LABELS,
 };
 use crate::shield::live_guard::decode_hex;
 use crate::shield::net_filter::{query_reg_dword, query_reg_sz, set_reg_dword, set_reg_sz};
@@ -32,10 +33,6 @@ pub const CHROMIUM_POLICY_SUBKEYS: [&str; 5] = [
 
 const GENERIC_BROWSER_NAMES: [&str; 7] = [
     "chrome", "msedge", "edge", "brave", "firefox", "vivaldi", "opera",
-];
-
-const GENERIC_DOMAIN_LABELS: [&str; 10] = [
-    "www", "web", "app", "mail", "news", "docs", "chat", "api", "cdn", "auth",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,6 +186,10 @@ pub fn build_match_criteria(apps: &[AppRuleDisplay], sites: &[SiteRuleDisplay]) 
         }
     }
     for site in &enabled_sites {
+        let d_low = site.domain.trim().trim_start_matches("www.").to_ascii_lowercase();
+        if d_low.contains('.') {
+            push_unique_lower(&mut c.domain_hosts, &d_low);
+        }
         let clean_site_label = site
             .label
             .split('/')
@@ -196,26 +197,16 @@ pub fn build_match_criteria(apps: &[AppRuleDisplay], sites: &[SiteRuleDisplay]) 
             .unwrap_or(&site.label)
             .trim()
             .to_ascii_lowercase();
-        if clean_site_label.len() >= 4 {
+        if clean_site_label.len() >= 4
+            && !GENERIC_SUBDOMAIN_LABELS.iter().any(|g| *g == clean_site_label)
+        {
             push_unique_lower(&mut c.display_names, &clean_site_label);
             push_unique_lower(&mut c.app_tokens, &clean_site_label);
         }
-        let d_low = site.domain.trim().trim_start_matches("www.").to_ascii_lowercase();
-        if d_low.contains('.') {
-            push_unique_lower(&mut c.domain_hosts, &d_low);
-        }
         if let Some(first_lbl) = d_low.split('.').next() {
-            if first_lbl.len() >= 4 && !GENERIC_DOMAIN_LABELS.iter().any(|g| *g == first_lbl) {
+            if first_lbl.len() >= 4 && !GENERIC_SUBDOMAIN_LABELS.iter().any(|g| *g == first_lbl) {
                 push_unique_lower(&mut c.display_names, first_lbl);
                 push_unique_lower(&mut c.app_tokens, first_lbl);
-            }
-        }
-        for hint in &site.title_hints {
-            let h = hint.trim().to_ascii_lowercase();
-            if h.contains('.') && !h.starts_with('.') && h.len() >= 5 {
-                push_unique_lower(&mut c.domain_hosts, &h);
-            } else if h.len() >= 4 && !h.starts_with('/') && !h.contains(" / ") {
-                push_unique_lower(&mut c.display_names, &h);
             }
         }
     }
@@ -666,12 +657,6 @@ pub fn build_chromium_notif_block_patterns(sites: &[SiteRuleDisplay]) -> Vec<Str
     };
     for s in sites.iter().filter(|x| x.enabled) {
         push_root(&s.domain);
-        for h in &s.title_hints {
-            let ht = h.trim();
-            if ht.contains('.') && !ht.starts_with('.') {
-                push_root(ht);
-            }
-        }
     }
     let enabled_sites: Vec<SiteRuleDisplay> = sites.iter().filter(|x| x.enabled).cloned().collect();
     for host in expand_hosts_sinkhole_domains(&enabled_sites) {
@@ -1222,6 +1207,22 @@ mod tests {
         assert!(!aumid_matches_criteria("OpenAI.Codex_2p2nqsd0c76g0!App", Some("Codex"), &c));
         assert!(!aumid_matches_criteria("Xbox.App", Some("Xbox"), &c));
         assert!(!aumid_matches_criteria("Windows.SystemToast.LowDisk", None, &c));
+
+        // Legacy custom rule with generic label/hint "open" must never match OpenAI/unrelated apps
+        let open_sites = vec![SiteRuleDisplay {
+            label: "Open".into(),
+            domain: "open.spotify.com".into(),
+            title_hints: vec!["open".into()],
+            enabled: true,
+        }];
+        let oc = build_match_criteria(&[], &open_sites);
+        assert!(!oc.display_names.iter().any(|d| d == "open"));
+        assert!(!oc.app_tokens.iter().any(|d| d == "open"));
+        assert!(oc.domain_hosts.iter().any(|h| h == "open.spotify.com"));
+        assert!(!aumid_matches_criteria("OpenAI.Codex_2p2nqsd0c76g0!App", Some("OpenAI"), &oc));
+        assert!(build_chromium_notif_block_patterns(&open_sites)
+            .iter()
+            .any(|p| p == "https://[*.]open.spotify.com"));
     }
 
     #[test]

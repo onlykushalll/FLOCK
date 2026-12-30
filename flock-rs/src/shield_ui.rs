@@ -816,16 +816,11 @@ fn submit_add_site(st: &mut ShieldState) {
         st.status_is_err = true;
         return;
     }
-    let lbl = clean.split('.').next().unwrap_or(&clean);
-    let mut chs = lbl.chars();
-    let title = match chs.next() {
-        Some(f) => format!("{}{}", f.to_ascii_uppercase(), chs.as_str()),
-        None => clean.clone(),
-    };
+    let title = crate::shield::domain_hash::clean_site_display_label(&clean);
     st.sites.push(SiteRuleDisplay {
         label: title,
         domain: clean.clone(),
-        title_hints: vec![lbl.to_string()],
+        title_hints: vec![],
         enabled: true,
     });
     st.adding_site = false;

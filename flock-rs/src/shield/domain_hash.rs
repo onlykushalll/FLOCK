@@ -44,6 +44,23 @@ pub const GENERIC_SUBDOMAIN_LABELS: &[&str] = &[
     "api", "cdn", "news",
 ];
 
+/// Derives a plain human label from a hostname without picking generic subdomains like `open`.
+pub fn clean_site_display_label(domain: &str) -> String {
+    let norm = normalize_host(domain).unwrap_or_else(|| domain.trim().to_ascii_lowercase());
+    let labels: Vec<&str> = norm.split('.').filter(|s| !s.is_empty()).collect();
+    let picked = labels
+        .iter()
+        .take(labels.len().saturating_sub(1).max(1))
+        .find(|lbl| !GENERIC_SUBDOMAIN_LABELS.iter().any(|g| g.eq_ignore_ascii_case(lbl)))
+        .copied()
+        .unwrap_or(labels.first().copied().unwrap_or(&norm));
+    let mut chs = picked.chars();
+    match chs.next() {
+        Some(f) => format!("{}{}", f.to_ascii_uppercase(), chs.as_str()),
+        None => norm,
+    }
+}
+
 fn strip_browser_chrome_suffix(raw: &str) -> &str {
     const CHROME_SUFFIXES: &[&str] = &[
         " - google chrome",
