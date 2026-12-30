@@ -33,9 +33,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileAttributesW, MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT,
+};
 use windows_sys::Win32::System::Console::{
     GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
 };
@@ -158,35 +160,35 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
 
 fn validate_out_dir(out: &Path, vault: &Path, sealed_dir: &Path, extras: &[PathBuf]) -> Result<PathBuf, String> {
     let out_c = canonicalize_planned_path(out)?;
-    if let Ok(sealed_c) = canonicalize_planned_path(sealed_dir) {
-        if paths_overlap(&out_c, &sealed_c) {
+    let sealed_c = canonicalize_planned_path(sealed_dir)
+        .map_err(|e| format!("cannot validate --sealed-dir ({}): {e}", sealed_dir.display()))?;
+    if paths_overlap(&out_c, &sealed_c) {
+        return Err(format!(
+            "--out ({}) must not overlap --sealed-dir ({})",
+            out_c.display(),
+            sealed_c.display()
+        ));
+    }
+    let vault_c = canonicalize_planned_path(vault)
+        .map_err(|e| format!("cannot validate --vault ({}): {e}", vault.display()))?;
+    if let Some(vp) = vault_c.parent() {
+        if paths_overlap(&out_c, vp) {
             return Err(format!(
-                "--out ({}) must not overlap --sealed-dir ({})",
+                "--out ({}) must be outside the vault directory ({})",
                 out_c.display(),
-                sealed_c.display()
+                vp.display()
             ));
         }
     }
-    if let Ok(vault_c) = canonicalize_planned_path(vault) {
-        if let Some(vp) = vault_c.parent() {
-            if paths_overlap(&out_c, vp) {
-                return Err(format!(
-                    "--out ({}) must be outside the vault directory ({})",
-                    out_c.display(),
-                    vp.display()
-                ));
-            }
-        }
-    }
     for ex in extras {
-        if let Ok(ex_c) = canonicalize_planned_path(ex) {
-            if paths_overlap(&out_c, &ex_c) {
-                return Err(format!(
-                    "--out ({}) must not overlap --extra-dir ({})",
-                    out_c.display(),
-                    ex_c.display()
-                ));
-            }
+        let ex_c = canonicalize_planned_path(ex)
+            .map_err(|e| format!("cannot validate --extra-dir ({}): {e}", ex.display()))?;
+        if paths_overlap(&out_c, &ex_c) {
+            return Err(format!(
+                "--out ({}) must not overlap --extra-dir ({})",
+                out_c.display(),
+                ex_c.display()
+            ));
         }
     }
     Ok(out_c)
@@ -254,6 +256,7 @@ fn sanitize_leaf_label(raw: &str, fallback: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn create_new_no_overwrite(target: &Path) -> Result<(File, PathBuf), String> {
     if let Some(parent) = target.parent() {
         ensure_no_reparse_ancestors(parent)?;
@@ -488,19 +491,137 @@ fn copy_dir_readonly(src: &Path, dst: &Path, files_out: &mut u64, bytes_out: &mu
     Ok(())
 }
 
+/// Writes recovered bytes to a unique `.partial` sibling and commits via `MoveFileExW`
+/// with flags=0 (never overwrites) only after flush + `sync_all()`. Removes `.partial` on Drop.
+struct PartialOutFile {
+    target: PathBuf,
+    temp_path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    committed: bool,
+}
+
+impl PartialOutFile {
+    fn create(target: &Path, buf_cap: usize) -> Result<Self, String> {
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        ensure_no_reparse_ancestors(parent)?;
+        fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        let mut rnd = [0u8; 6];
+        crate::mem::csprng_fill(&mut rnd)?;
+        let temp_path = parent.join(format!(
+            ".~flk_rec_{}_{}.partial",
+            std::process::id(),
+            to_hex(&rnd)
+        ));
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|e| format!("create partial {}: {e}", temp_path.display()))?;
+        Ok(Self {
+            target: target.to_path_buf(),
+            temp_path,
+            writer: Some(BufWriter::with_capacity(buf_cap, f)),
+            committed: false,
+        })
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.writer
+            .as_mut()
+            .ok_or_else(|| "partial writer closed".to_string())?
+            .write_all(bytes)
+            .map_err(|e| format!("write {}: {e}", self.temp_path.display()))
+    }
+
+    fn writer_mut(&mut self) -> Result<&mut BufWriter<File>, String> {
+        self.writer
+            .as_mut()
+            .ok_or_else(|| "partial writer closed".to_string())
+    }
+
+    fn commit(mut self) -> Result<PathBuf, String> {
+        let mut w = self
+            .writer
+            .take()
+            .ok_or_else(|| "partial writer closed".to_string())?;
+        w.flush()
+            .map_err(|e| format!("flush {}: {e}", self.temp_path.display()))?;
+        let f = w
+            .into_inner()
+            .map_err(|e| format!("flush {}: {e}", self.temp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", self.temp_path.display()))?;
+        drop(f);
+
+        let src_w = wide_str(&self.temp_path);
+        let try_move = |dst: &Path| -> Result<bool, String> {
+            let dst_w = wide_str(dst);
+            let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+            if ok != 0 {
+                return Ok(true);
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS {
+                return Ok(false);
+            }
+            Err(format!(
+                "move {} -> {} failed (win32 {err})",
+                self.temp_path.display(),
+                dst.display()
+            ))
+        };
+
+        if try_move(&self.target)? {
+            self.committed = true;
+            return Ok(self.target.clone());
+        }
+        let parent = self.target.parent().unwrap_or_else(|| Path::new("."));
+        let stem = self
+            .target
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into());
+        let ext = self
+            .target
+            .extension()
+            .map(|s| s.to_string_lossy().into_owned());
+        for n in 1..=9999u32 {
+            let name = match &ext {
+                Some(ex) => format!("{stem} (recovered {n}).{ex}"),
+                None => format!("{stem} (recovered {n})"),
+            };
+            let cand = parent.join(name);
+            if try_move(&cand)? {
+                self.committed = true;
+                return Ok(cand);
+            }
+        }
+        Err(format!(
+            "too many recovery filename collisions for {}",
+            self.target.display()
+        ))
+    }
+}
+
+impl Drop for PartialOutFile {
+    fn drop(&mut self) {
+        self.writer.take();
+        if !self.committed {
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
 fn copy_file_readonly(src: &Path, dst: &Path, bytes_out: &mut u64) -> Result<PathBuf, String> {
     if is_reparse_point(src) {
         return Err(format!("refusing reparse point file: {}", src.display()));
     }
     let mut r = BufReader::with_capacity(256 * 1024, File::open(src).map_err(|e| format!("open {}: {e}", src.display()))?);
-    let (mut f, actual) = create_new_no_overwrite(dst)?;
-    {
-        let mut w = BufWriter::with_capacity(256 * 1024, &mut f);
-        let copied = io::copy(&mut r, &mut w).map_err(|e| format!("copy {} -> {}: {e}", src.display(), actual.display()))?;
-        w.flush().map_err(|e| format!("flush {}: {e}", actual.display()))?;
-        *bytes_out = bytes_out.saturating_add(copied);
-    }
-    f.sync_all().map_err(|e| format!("sync {}: {e}", actual.display()))?;
+    let mut out = PartialOutFile::create(dst, 256 * 1024)?;
+    let copied = io::copy(&mut r, out.writer_mut()?)
+        .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+    let actual = out.commit()?;
+    *bytes_out = bytes_out.saturating_add(copied);
     Ok(actual)
 }
 
@@ -578,7 +699,7 @@ fn process_hybrid_caches(
     for (idx, safe_rel) in rels.iter().enumerate() {
         let src = hc_dir.join(idx.to_string());
         if !src.exists() {
-            continue;
+            return Err(format!("missing hybrid cache directory hc\\{idx} for {}", safe_rel.display()));
         }
         if let Some(root) = out_root {
             copy_dir_readonly(&src, &root.join(safe_rel), &mut files, &mut bytes)?;
@@ -686,8 +807,7 @@ fn process_v6<R: Read>(
         let mut sr = BufReader::with_capacity(512 * 1024, sf);
         for ent in list {
             let mut out_file = if let Some(root) = out_root {
-                let (f, _) = create_new_no_overwrite(&root.join(&ent.rel))?;
-                Some(BufWriter::with_capacity(256 * 1024, f))
+                Some(PartialOutFile::create(&root.join(&ent.rel), 256 * 1024)?)
             } else {
                 None
             };
@@ -708,14 +828,13 @@ fn process_v6<R: Read>(
                 let aad = c_idx.to_le_bytes();
                 cipher.open_in_place(&nonce_i, &aad, &mut pkt[..want], &tag_i)?;
                 if let Some(ref mut w) = out_file {
-                    w.write_all(&pkt[..want]).map_err(|e| e.to_string())?;
+                    w.write_all(&pkt[..want])?;
                 }
                 rem -= want as u64;
                 c_idx = c_idx.saturating_add(1);
             }
-            if let Some(mut w) = out_file {
-                w.flush().map_err(|e| e.to_string())?;
-                w.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
+            if let Some(w) = out_file {
+                w.commit()?;
             }
             total_files = total_files.saturating_add(1);
             total_bytes = total_bytes.saturating_add(ent.size);
@@ -735,8 +854,7 @@ fn process_v6<R: Read>(
         let mut seq_i = 0u64;
         for ent in &big_list {
             let mut out_file = if let Some(root) = out_root {
-                let (f, _) = create_new_no_overwrite(&root.join(&ent.rel))?;
-                Some(BufWriter::with_capacity(512 * 1024, f))
+                Some(PartialOutFile::create(&root.join(&ent.rel), 512 * 1024)?)
             } else {
                 None
             };
@@ -757,15 +875,14 @@ fn process_v6<R: Read>(
                 let aad = seq_i.to_le_bytes();
                 cipher.open_in_place(&nonce_i, &aad, &mut pkt[..want], &tag_i)?;
                 if let Some(ref mut w) = out_file {
-                    w.write_all(&pkt[..want]).map_err(|e| e.to_string())?;
+                    w.write_all(&pkt[..want])?;
                 }
                 rem -= want as u64;
                 c_idx = c_idx.saturating_add(1);
                 seq_i = seq_i.saturating_add(1);
             }
-            if let Some(mut w) = out_file {
-                w.flush().map_err(|e| e.to_string())?;
-                w.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
+            if let Some(w) = out_file {
+                w.commit()?;
             }
             total_files = total_files.saturating_add(1);
             total_bytes = total_bytes.saturating_add(ent.size);
@@ -847,6 +964,13 @@ fn process_v4<R: Read>(
             return Err(format!("refusing reparse point v4 file: {}", fp.display()));
         }
         let mut src = File::open(&fp).map_err(|e| format!("open v4 {}: {e}", fp.display()))?;
+        let actual_len = src.metadata().map_err(|e| format!("stat v4 {}: {e}", fp.display()))?.len();
+        if (hdr_len as u64) > orig_size || actual_len != orig_size {
+            volatile_zero(&mut hbuf);
+            return Err(format!(
+                "v4 file {id}.b length mismatch: got {actual_len} B, expected {orig_size} B"
+            ));
+        }
         if hdr_len > 0 {
             src.read_exact(&mut hbuf[..hdr_len]).map_err(|e| format!("read v4 hdr {id}: {e}"))?;
             let nonce_i = xor_chunk_nonce(&base_nonce, id as u64);
@@ -854,16 +978,17 @@ fn process_v4<R: Read>(
             cipher.open_in_place(&nonce_i, &aad, &mut hbuf[..hdr_len], &tag)?;
         }
         if let Some(root) = out_root {
-            let (mut f, _) = create_new_no_overwrite(&root.join(&safe_rel))?;
-            {
-                let mut w = BufWriter::with_capacity(256 * 1024, &mut f);
-                if hdr_len > 0 {
-                    w.write_all(&hbuf[..hdr_len]).map_err(|e| e.to_string())?;
-                }
-                io::copy(&mut src, &mut w).map_err(|e| format!("copy v4 tail {id}: {e}"))?;
-                w.flush().map_err(|e| e.to_string())?;
+            let mut out = PartialOutFile::create(&root.join(&safe_rel), 256 * 1024)?;
+            if hdr_len > 0 {
+                out.write_all(&hbuf[..hdr_len])?;
             }
-            f.sync_all().map_err(|e| e.to_string())?;
+            let copied_tail = io::copy(&mut src, out.writer_mut()?)
+                .map_err(|e| format!("copy v4 tail {id}: {e}"))?;
+            if (hdr_len as u64).saturating_add(copied_tail) != orig_size {
+                volatile_zero(&mut hbuf);
+                return Err(format!("v4 file {id}.b truncated during copy"));
+            }
+            out.commit()?;
         }
         total_bytes = total_bytes.saturating_add(orig_size);
     }
@@ -903,7 +1028,7 @@ fn process_v5<R: Read>(
     }
     let pos = 2 + pl;
     let file_count = u32::from_le_bytes(mb[pos..pos + 4].try_into().unwrap());
-    let _manifest_bytes = u64::from_le_bytes(mb[pos + 4..pos + 12].try_into().unwrap());
+    let manifest_bytes = u64::from_le_bytes(mb[pos + 4..pos + 12].try_into().unwrap());
 
     if q_dir.join("caches.hc").is_file() {
         return Err(format!("stale caches.hc alongside V5 blob in {}", q_dir.display()));
@@ -915,14 +1040,25 @@ fn process_v5<R: Read>(
     if !tree_dir.is_dir() {
         return Ok((0, 0));
     }
-    if let Some(root) = out_root {
+    let (fc, tb) = if let Some(root) = out_root {
         let mut fc = 0u64;
         let mut tb = 0u64;
         copy_dir_readonly(&tree_dir, root, &mut fc, &mut tb)?;
-        Ok((fc, tb))
+        (fc, tb)
     } else {
-        count_dir_files_readonly(&tree_dir)
+        count_dir_files_readonly(&tree_dir)?
+    };
+    if fc < file_count as u64 {
+        return Err(format!(
+            "incomplete V5 tree: found {fc} file(s), manifest expects at least {file_count}"
+        ));
     }
+    if fc == file_count as u64 && tb != manifest_bytes {
+        return Err(format!(
+            "V5 tree byte count mismatch: found {tb} B, manifest expects {manifest_bytes} B"
+        ));
+    }
+    Ok((fc, tb))
 }
 
 fn process_v2_stream<R: Read>(
@@ -986,8 +1122,7 @@ fn process_v2_stream<R: Read>(
     let mut chunk_idx = 0u64;
     for (safe_rel, size) in &entries {
         let mut out_w = if let Some(root) = out_root {
-            let (f, _) = create_new_no_overwrite(&root.join(safe_rel))?;
-            Some(BufWriter::with_capacity(256 * 1024, f))
+            Some(PartialOutFile::create(&root.join(safe_rel), 256 * 1024)?)
         } else {
             None
         };
@@ -1002,14 +1137,13 @@ fn process_v2_stream<R: Read>(
             let aad = chunk_idx.to_le_bytes();
             cipher.open_in_place(&nonce_i, &aad, &mut buf[..want], &tag_i)?;
             if let Some(ref mut w) = out_w {
-                w.write_all(&buf[..want]).map_err(|e| e.to_string())?;
+                w.write_all(&buf[..want])?;
             }
             rem -= want as u64;
             chunk_idx = chunk_idx.saturating_add(1);
         }
-        if let Some(mut w) = out_w {
-            w.flush().map_err(|e| e.to_string())?;
-            w.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
+        if let Some(w) = out_w {
+            w.commit()?;
         }
     }
     volatile_zero(&mut buf);
@@ -1087,9 +1221,9 @@ fn process_v1_blob(
         let size = u64::from_le_bytes(take(&mut cur, 8)?.try_into().unwrap()) as usize;
         let bytes = take(&mut cur, size)?;
         if let Some(root) = out_root {
-            let (mut f, _) = create_new_no_overwrite(&root.join(&safe_rel))?;
-            f.write_all(bytes).map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
+            let mut out = PartialOutFile::create(&root.join(&safe_rel), 64 * 1024)?;
+            out.write_all(bytes)?;
+            out.commit()?;
         }
         total_bytes = total_bytes.saturating_add(size as u64);
     }
@@ -1250,8 +1384,7 @@ fn process_file_entry(
         };
         let mut out_w = if let Some(base) = out_base {
             let leaf = sanitize_leaf_label(leaf_src, &file_slug(&entry.file_path));
-            let (f, _) = create_new_no_overwrite(&base.join("files").join(leaf))?;
-            Some(BufWriter::with_capacity(256 * 1024, f))
+            Some(PartialOutFile::create(&base.join("files").join(leaf), 256 * 1024)?)
         } else {
             None
         };
@@ -1274,17 +1407,16 @@ fn process_file_entry(
             let aad = chunk_idx.to_le_bytes();
             cipher.open_in_place(&nonce_i, &aad, &mut buf[..want], &tag_i)?;
             if let Some(ref mut w) = out_w {
-                w.write_all(&buf[..want]).map_err(|e| e.to_string())?;
+                w.write_all(&buf[..want])?;
             }
             rem -= want as u64;
             chunk_idx = chunk_idx.saturating_add(1);
         }
         volatile_zero(&mut buf);
-        if let Some(mut w) = out_w {
-            w.flush().map_err(|e| e.to_string())?;
-            w.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
-        }
         ensure_eof(&mut r, "FLKFILE1 stream")?;
+        if let Some(w) = out_w {
+            w.commit()?;
+        }
         Ok(orig_size)
     })();
     volatile_zero(&mut eph_key);
@@ -2152,6 +2284,56 @@ mod tests {
         assert!(sal_out.join("salvage").join(&f5_slug).join("tree").join("photo.png").is_file());
         assert!(sal_out.join("salvage").join(&f6_slug).join("hc").join("0").join("cache.bin").is_file());
         assert!(sal_out.join("salvage").join("stage").join(".~flk_ab.stage").is_file());
+
+        // Restore with tampered V6 shard MUST leave zero final file or .partial debris behind.
+        let bad_out = root.join("bad_out");
+        let bad_rsum = cmd_verify_or_restore(&session, &sealed_d, Some(&bad_out));
+        assert_eq!(bad_rsum.failed, 1);
+        let bad_f6 = bad_out.join("folders").join(format!("{f6_slug}_FolderV6"));
+        assert!(!bad_f6.join("sub").join("a.txt").exists());
+        if let Ok(rd) = fs::read_dir(bad_f6.join("sub")) {
+            assert_eq!(rd.count(), 0, "no .partial file may remain after failed decrypt");
+        }
+
+        // Negative verify checks: truncated V4 .b, incomplete V5 tree, missing hc\0.
+        let orig_s0 = s0_bytes.clone();
+        fs::write(f6_q.join("sh").join("0.s"), &orig_s0).unwrap();
+        // 1) Truncate V4 tail by 1 byte -> verify must fail
+        fs::write(f4_q.join("0.b"), &blob4[..blob4.len() - 1]).unwrap();
+        let v_v4 = cmd_verify_or_restore(&session, &sealed_d, None);
+        assert_eq!(v_v4.failed, 1, "truncated V4 tail must fail verify");
+        fs::write(f4_q.join("0.b"), &blob4).unwrap();
+        // 2) Delete V5 tree file -> verify must fail
+        fs::remove_file(f5_q.join("tree").join("photo.png")).unwrap();
+        let v_v5 = cmd_verify_or_restore(&session, &sealed_d, None);
+        assert_eq!(v_v5.failed, 1, "incomplete V5 tree must fail verify");
+        fs::write(f5_q.join("tree").join("photo.png"), b"PNGDATA").unwrap();
+        // 3) Rename hc\0 -> verify must fail (missing hybrid cache dir)
+        fs::rename(f6_q.join("hc").join("0"), f6_q.join("hc").join("0_gone")).unwrap();
+        let v_hc = cmd_verify_or_restore(&session, &sealed_d, None);
+        assert_eq!(v_hc.failed, 1, "missing hc/0 must fail verify");
+        fs::rename(f6_q.join("hc").join("0_gone"), f6_q.join("hc").join("0")).unwrap();
+
+        // Real non-recursive DENY ACL test on .q: origin.bin, caches.hc, tree, and hc are STILL salvaged,
+        // while ACL-denied read_dir(.q) is explicitly reported as a failure!
+        fs::write(f5_q.join("origin.bin"), b"orig-marker").unwrap();
+        let deny_status = std::process::Command::new("icacls")
+            .arg(&f5_q)
+            .args(["/deny", "*S-1-1-0:(RX,D)"])
+            .status()
+            .unwrap();
+        assert!(deny_status.success());
+        let sal_acl = root.join("salvage_acl");
+        let acl_sum = cmd_salvage_v5(&session, &sealed_d, &[], &sal_acl).unwrap();
+        let _ = std::process::Command::new("icacls")
+            .arg(&f5_q)
+            .args(["/remove:d", "*S-1-1-0"])
+            .status();
+        assert!(acl_sum.failed >= 1, "ACL-denied read_dir(.q) must count as failure");
+        assert!(sal_acl.join("salvage").join(&f5_slug).join("tree").join("photo.png").is_file());
+        assert!(sal_acl.join("salvage").join(&f5_slug).join("meta").join("origin.bin").is_file());
+        assert!(sal_acl.join("salvage").join(&f6_slug).join("meta").join("caches.hc").is_file());
+        assert!(sal_acl.join("salvage").join(&f6_slug).join("hc").join("0").join("cache.bin").is_file());
 
         // Also confirm vault.dat was NEVER modified across all operations!
         assert_eq!(before_bytes, fs::read(&vault_p).unwrap());
