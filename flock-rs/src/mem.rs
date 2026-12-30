@@ -5,9 +5,10 @@ use windows_sys::Win32::Security::Cryptography::{
     BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
 use windows_sys::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, VirtualLock, VirtualUnlock, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-    PAGE_READWRITE,
+    GetProcessWorkingSetSizeEx, SetProcessWorkingSetSizeEx, VirtualAlloc, VirtualFree,
+    VirtualLock, VirtualUnlock, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 struct ActiveRegion {
     ptr: usize,
@@ -15,9 +16,40 @@ struct ActiveRegion {
 }
 
 static ACTIVE_REGIONS: OnceLock<Mutex<Vec<ActiveRegion>>> = OnceLock::new();
+static WORKING_SET_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn registry() -> &'static Mutex<Vec<ActiveRegion>> {
     ACTIVE_REGIONS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Serializes `GetProcessWorkingSetSizeEx` -> `SetProcessWorkingSetSizeEx` -> `VirtualLock`
+/// under a single mutex and restores the prior working-set limits if the retry lock fails.
+/// Stays non-fatal (`false`) when a job object or policy refuses working-set raises.
+fn lock_pages(ptr: *const core::ffi::c_void, len: usize) -> bool {
+    let _ws_guard = WORKING_SET_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        if VirtualLock(ptr, len) != 0 {
+            return true;
+        }
+        let process = GetCurrentProcess();
+        let (mut orig_min, mut orig_max, mut orig_flags) = (0usize, 0usize, 0u32);
+        if GetProcessWorkingSetSizeEx(process, &mut orig_min, &mut orig_max, &mut orig_flags) == 0 {
+            return false;
+        }
+        let new_min = orig_min.saturating_add(len).saturating_add(64 * 1024);
+        let new_max = orig_max.max(new_min.saturating_add(1024 * 1024));
+        if SetProcessWorkingSetSizeEx(process, new_min, new_max, orig_flags) == 0 {
+            return false;
+        }
+        if VirtualLock(ptr, len) != 0 {
+            return true;
+        }
+        let _ = SetProcessWorkingSetSizeEx(process, orig_min, orig_max, orig_flags);
+        false
+    }
 }
 
 /// Overwrites memory using volatile stores so the compiler cannot elide wiping.
@@ -98,7 +130,7 @@ impl PinnedBuffer {
             )
         } as *mut u8;
         let ptr = NonNull::new(raw).ok_or_else(|| "VirtualAlloc failed".to_string())?;
-        let locked = unsafe { VirtualLock(ptr.as_ptr() as *const _, alloc_len) != 0 };
+        let locked = lock_pages(ptr.as_ptr() as *const _, alloc_len);
         if let Ok(mut reg) = registry().lock() {
             reg.push(ActiveRegion {
                 ptr: ptr.as_ptr() as usize,
@@ -236,5 +268,17 @@ mod tests {
         drop(p);
         assert!(registry().lock().unwrap().len() >= 3);
         drop(split);
+    }
+
+    #[test]
+    fn slot_sized_buffers_two_concurrent_do_not_panic_and_check_lock() {
+        let a = PinnedBuffer::new(4 * 1024 * 1024).unwrap();
+        let b = PinnedBuffer::new(4 * 1024 * 1024).unwrap();
+        assert_eq!(a.len(), 4 * 1024 * 1024);
+        assert_eq!(b.len(), 4 * 1024 * 1024);
+        if std::env::var_os("FLOCK_REQUIRE_PAGE_LOCK").is_some() {
+            assert!(a.is_locked_in_ram(), "first 4 MiB slot must lock when elevated");
+            assert!(b.is_locked_in_ram(), "second 4 MiB slot must lock when elevated");
+        }
     }
 }
