@@ -846,7 +846,13 @@ pub fn run_gui_ex(
         });
         crate::shield::notif_guard::warm_start_apps_cache_async();
 
-        (*state_ptr).overlay = OverlayController::create(hwnd, baseline_text_sha);
+        // Only create `FlockNotesPaneW5` when the legacy Explorer overlay is enabled;
+        // keeps zero hidden WS_POPUP surface at boot in strict No-Access mode (prevents DWM black-box ghosts).
+        (*state_ptr).overlay = if (*state_ptr).overlay_enabled {
+            OverlayController::create(hwnd, baseline_text_sha)
+        } else {
+            None
+        };
         (*state_ptr).hud = HudController::create(hwnd);
         sync_hud_hotkey_labels(&*state_ptr);
         (*state_ptr).explorer_hooks = install_explorer_hooks(hwnd);
@@ -2950,12 +2956,16 @@ fn handle_action(st: &mut AppState, act: Action) {
             st.overlay_enabled = next;
             let _ = set_overlay_config_enabled(next);
             if !next {
-                if let Some(ref ov) = st.overlay {
+                if let Some(ov) = st.overlay.take() {
                     ov.hide_immediately();
+                    ov.destroy();
                 }
                 spawn_close_explorer_windows(st.guard_hashes.clone());
                 st.status_msg = "Enabling strict No-Access lock...".into();
             } else {
+                if st.overlay.is_none() {
+                    st.overlay = OverlayController::create(st.hwnd, st.baseline_text_sha);
+                }
                 st.status_msg = "Enabling Explorer view-area overlay...".into();
             }
             st.status_is_err = false;

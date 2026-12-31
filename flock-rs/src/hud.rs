@@ -47,8 +47,6 @@ const HUD_CLASS: &str = "FlockNotesHudW5";
 const HUD_TIMER_ID: usize = 31;
 const HUD_TICK_MS: u32 = 33; // 30 FPS max while animating; steady phases skip redraws to save CPU
 const SHADOW_PAD: i32 = 16;
-const HUD_W_DEFAULT: i32 = 352;
-const HUD_H_DEFAULT: i32 = 152;
 const PILL_LOCKED_MS: u32 = 2600;
 const PILL_UNLOCKED_MS: u32 = 3600;
 const MAX_HUD_PIN: usize = 96;
@@ -467,10 +465,10 @@ impl HudController {
                 cls.as_ptr(),
                 wide("Flock Notes Quick").as_ptr(),
                 WS_POPUP,
+                -32000,
+                -32000,
                 0,
                 0,
-                HUD_W_DEFAULT + SHADOW_PAD * 2,
-                HUD_H_DEFAULT + SHADOW_PAD * 2,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 hinst,

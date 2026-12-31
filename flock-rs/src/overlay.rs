@@ -37,8 +37,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetClientRect, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextW,
     IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MessageBoxW, PostMessageW,
     RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    GW_HWNDPREV, HWND_TOP, IDC_ARROW, IDC_HAND, MB_ICONERROR, MB_OK, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
+    GW_HWNDPREV, HWND_TOP, IDC_ARROW, IDC_HAND, MB_ICONERROR, MB_OK, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
@@ -461,10 +462,10 @@ impl OverlayController {
                 cls.as_ptr(),
                 title.as_ptr(),
                 WS_POPUP,
+                -32000,
+                -32000,
                 0,
                 0,
-                320,
-                320,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 hinst,
@@ -525,7 +526,7 @@ impl OverlayController {
                 };
                 if need_hide {
                     KillTimer(self.hwnd, TIMER_ANIM_ID);
-                    ShowWindow(self.hwnd, SW_HIDE);
+                    park_overlay_hidden(self.hwnd);
                 }
                 return scan;
             }
@@ -604,7 +605,7 @@ impl OverlayController {
                 };
                 if need_hide {
                     KillTimer(self.hwnd, TIMER_ANIM_ID);
-                    ShowWindow(self.hwnd, SW_HIDE);
+                    park_overlay_hidden(self.hwnd);
                 }
             }
         }
@@ -627,7 +628,7 @@ impl OverlayController {
                 st.clear_pin();
             }
             KillTimer(self.hwnd, TIMER_ANIM_ID);
-            ShowWindow(self.hwnd, SW_HIDE);
+            park_overlay_hidden(self.hwnd);
         }
     }
 
@@ -646,6 +647,19 @@ impl OverlayController {
             unsafe { CoUninitialize() };
         }
     }
+}
+
+unsafe fn park_overlay_hidden(hwnd: HWND) {
+    ShowWindow(hwnd, SW_HIDE);
+    SetWindowPos(
+        hwnd,
+        ptr::null_mut(),
+        -32000,
+        -32000,
+        0,
+        0,
+        SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
+    );
 }
 
 fn cur_rect_differs(hwnd: HWND, expected: RECT) -> bool {
@@ -693,7 +707,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         st.target = None;
                         st.clear_pin();
                         KillTimer(hwnd, TIMER_ANIM_ID);
-                        ShowWindow(hwnd, SW_HIDE);
+                        park_overlay_hidden(hwnd);
                         return 0;
                     }
                     if let Some(live_rc) = valid_view_client_rect(tgt.view_hwnd, tgt.root_hwnd) {
