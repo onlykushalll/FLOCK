@@ -1,5 +1,5 @@
 ﻿use crate::shield::app_guard::{
-    any_component_is_reparse_point, app_target_basenames, apply_deny_execute,
+    any_component_is_reparse_point, app_target_basenames,
     is_local_drive_abs_path, is_process_elevated, is_reparse_point, list_running_processes,
     pin_non_reparse_dir, remove_deny_execute, restore_ifeo_debugger, run_cmd_timeout,
     sample_preset_apps, set_ifeo_debugger, set_process_dacl_hardened, system_exe_path,
@@ -25,13 +25,17 @@ use crate::shield::net_filter::{
     PolicyValueSnapshot, ProxySnapshot, WinHttpSnapshot,
 };
 use crate::shield::notif_guard::{
-    apply_chromium_list_policies, apply_chromium_notif_block_policies, apply_notif_mute,
+    apply_chromium_list_policies, apply_chromium_notif_block_policies,
     build_chromium_url_blocklist_patterns, bump_notif_lock_epoch,
     clear_all_chromium_url_and_notif_policies, clear_matching_notifications,
     discover_matching_aumids_cached, is_allowed_notif_policy_subkey, is_safe_aumid,
-    read_notif_setting_snapshot, restore_chromium_notif_block_policies, restore_notif_setting,
+    read_notif_setting_snapshot, restore_chromium_notif_block_policies,
     snapshot_chromium_list_policy, snapshot_chromium_notif_policy, NotifPolicySnapshot,
     NotifSettingSnapshot, CHROMIUM_POLICY_SUBKEYS, NOTIF_SETTINGS_SUBKEY,
+};
+use crate::shield::reconciler::{
+    apply_all as reconcile_apply_all, revert_all as reconcile_revert_all, ExeDenyResource, Journal,
+    NotifSettingResource, Resource,
 };
 use crate::shield::wfp_guard::{discover_browser_binaries_for_wfp, WfpDynamicSession};
 use sha2::{Digest, Sha256};
@@ -1601,8 +1605,8 @@ pub fn engage_live_lock(
             Err(e) => report.warnings.push(e),
         }
     }
-    // 2a. Apply instant native HKCU notification mutes (cached Get-StartApps, zero PS wait)
-    //     BEFORE the slower `icacls` loop to narrow the push-notification race window.
+    // 2a. Declarative Resource Reconciler: instant native HKCU notification mutes
+    //     BEFORE exe ACL denies to narrow the push-notification race window.
     let (notif_criteria, matched_aumids) = discover_matching_aumids_cached(apps, sites);
     if !matched_aumids.is_empty() {
         for aumid in &matched_aumids {
@@ -1612,15 +1616,23 @@ pub fn engage_live_lock(
             }
         }
         let _ = save_recovery_incremental(&rec_path, &rec);
-        for aumid in &matched_aumids {
-            match apply_notif_mute(NOTIF_SETTINGS_SUBKEY, aumid) {
-                Ok(()) => report.notifs_muted += 1,
-                Err(e) => report.warnings.push(e),
-            }
-        }
+        let mut notif_journal = Journal::in_memory();
+        let mut notif_resources: Vec<Box<dyn Resource>> = matched_aumids
+            .iter()
+            .map(|aid| {
+                Box::new(NotifSettingResource {
+                    root_subkey: NOTIF_SETTINGS_SUBKEY.to_string(),
+                    aumid: aid.clone(),
+                }) as Box<dyn Resource>
+            })
+            .collect();
+        let nrep = reconcile_apply_all(&mut notif_resources, &mut notif_journal);
+        report.notifs_muted = nrep.applied + nrep.already_locked;
+        report.warnings.extend(nrep.warnings);
     }
 
-    // 2b. NTFS DENY RX (`icacls`)
+    // 2b. Declarative Resource Reconciler: native advapi32 DENY FILE_READ_DATA|FILE_EXECUTE
+    let mut exe_resources: Vec<Box<dyn Resource>> = Vec::new();
     for app in apps.iter().filter(|a| a.enabled) {
         if app.exe_path.contains('\\') || app.exe_path.contains('/') {
             let p = PathBuf::from(&app.exe_path);
@@ -1631,14 +1643,15 @@ pub fn engage_live_lock(
                     rec.exes.push(p.clone());
                     let _ = save_recovery_incremental(&rec_path, &rec);
                 }
-                match apply_deny_execute(&p) {
-                    Ok(_) => {
-                        report.ntfs_count += 1;
-                    }
-                    Err(e) => report.warnings.push(e),
-                }
+                exe_resources.push(Box::new(ExeDenyResource { exe_path: p }));
             }
         }
+    }
+    if !exe_resources.is_empty() {
+        let mut exe_journal = Journal::in_memory();
+        let erep = reconcile_apply_all(&mut exe_resources, &mut exe_journal);
+        report.ntfs_count = erep.applied + erep.already_locked;
+        report.warnings.extend(erep.warnings);
     }
 
     // 3. Native in-process WinRT toast history clear (<5 ms) + optional detached browser-toast sweep
@@ -1721,12 +1734,17 @@ pub fn release_live_lock(proxy: Option<&LoopbackFilterProxy>) -> Result<String, 
                 errs.push(e);
             }
         }
-        for exe in &r.exes {
-            if is_safe_exe_restore_path(exe) {
-                if let Err(e) = remove_deny_execute(exe) {
-                    errs.push(e);
+        if !r.exes.is_empty() {
+            let mut exe_journal = Journal::in_memory();
+            let mut exe_resources: Vec<Box<dyn Resource>> = Vec::new();
+            for exe in &r.exes {
+                if is_safe_exe_restore_path(exe) {
+                    let key = exe.to_string_lossy().to_string();
+                    let _ = exe_journal.record_before_apply(ExeDenyResource::KIND, &key, "1");
+                    exe_resources.push(Box::new(ExeDenyResource { exe_path: exe.clone() }));
                 }
             }
+            errs.extend(reconcile_revert_all(&mut exe_resources, &exe_journal).warnings);
         }
         if let Some(ref ff) = r.ff_policy {
             if is_allowed_ff_policy_path(ff) {
@@ -1737,10 +1755,22 @@ pub fn release_live_lock(proxy: Option<&LoopbackFilterProxy>) -> Result<String, 
                 }
             }
         }
-        for ns in &r.notif_settings {
-            if let Err(e) = restore_notif_setting(NOTIF_SETTINGS_SUBKEY, ns) {
-                errs.push(e);
+        if !r.notif_settings.is_empty() {
+            let mut notif_journal = Journal::in_memory();
+            let mut notif_resources: Vec<Box<dyn Resource>> = Vec::new();
+            for ns in &r.notif_settings {
+                let key = format!("{}::{}", NOTIF_SETTINGS_SUBKEY, ns.aumid);
+                let _ = notif_journal.record_before_apply(
+                    NotifSettingResource::KIND,
+                    &key,
+                    &ns.serialize_line(),
+                );
+                notif_resources.push(Box::new(NotifSettingResource {
+                    root_subkey: NOTIF_SETTINGS_SUBKEY.to_string(),
+                    aumid: ns.aumid.clone(),
+                }));
             }
+            errs.extend(reconcile_revert_all(&mut notif_resources, &notif_journal).warnings);
         }
         if !r.notif_policies.is_empty() {
             if let Err(e) = restore_chromium_notif_block_policies(&r.notif_policies) {

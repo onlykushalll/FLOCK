@@ -129,9 +129,10 @@ fn run_cli(
 ) -> i32 {
     match args[0].as_str() {
         "version" | "--version" | "-v" => {
-            println!("FLOCK 5.3.0 (native, rust, win32, Zero-PS COM Notifs + Native ACL + WSAPoll Proxy)");
+            println!("FLOCK 5.4.0 (native, rust, win32, Resource Reconciler + --doctor + Zero-PS COM)");
             0
         }
+        "doctor" | "--doctor" => run_doctor(),
         "--set-capture-block" | "capture-block" => {
             let val = args.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "status".into());
             match val.as_str() {
@@ -722,7 +723,7 @@ fn run_folder_cli(args: &[String]) -> i32 {
 }
 
 fn run_selftest(mitigations: defense::MitigationReport, baseline_sha: Option<[u8; 32]>) -> i32 {
-    println!("FLOCK 5.3.0 self-test suite");
+    println!("FLOCK 5.4.0 self-test suite");
     let mut pass = 0u32;
     let mut fail = 0u32;
 
@@ -864,9 +865,98 @@ fn arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str())
 }
 
+fn run_doctor() -> i32 {
+    let elevated = shield::app_guard::is_process_elevated();
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() };
+    let scale_pct = (dpi.max(96) * 100) / 96;
+    let autolock = legacy::auto_lock_config_enabled();
+    let capture_block = legacy::capture_block_config_enabled();
+    let hard_enc = legacy::harder_encryption_config_enabled();
+    let overlay = legacy::overlay_config_enabled();
+    let shield_sync = legacy::shield_sync_config_enabled();
+
+    let (apps, sites, strict_ip, strict_pol) = shield::live_guard::load_shield_rules();
+    let apps_en = apps.iter().filter(|a| a.enabled).count();
+    let sites_en = sites.iter().filter(|s| s.enabled).count();
+    let listener = shield::notif_guard::query_notification_listener_status();
+    let apps_com = shield::notif_guard::discover_start_app_aumids_native()
+        .map(|v| v.len())
+        .unwrap_or(0);
+
+    let pending_rec = shield::live_guard::has_pending_recovery();
+    let hosts_mark = shield::net_filter::hosts_has_flock_markers();
+    let dead_proxy = shield::net_filter::has_dead_wininet_loopback_proxy();
+    let wh = shield::net_filter::read_winhttp_proxy();
+    let wh_loop = !wh.direct && wh.proxy_server.starts_with("127.0.0.1:");
+    let autodoh_lock = shield::net_filter::read_windows_autodoh() == Some(0);
+    let stale_pol = shield::net_filter::has_stale_policy_leftovers();
+
+    let guarded = legacy::list_guard_dpapi_entries();
+    let sealed_cnt = guarded.iter().filter(|(s, _)| *s).count();
+    let unsealed_cnt = guarded.len().saturating_sub(sealed_cnt);
+
+    let sdir = legacy::sealed_dir();
+    let mut orphan_q = 0usize;
+    if let Ok(rd) = std::fs::read_dir(&sdir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("q")) {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if p.join("origin.bin").is_file() && !sdir.join(format!("{stem}.dat")).exists() {
+                        orphan_q += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut flagged_dirs: Vec<String> = Vec::new();
+    for (_, path) in &guarded {
+        let lc = path.to_ascii_lowercase();
+        let mut tags = Vec::new();
+        if lc.contains("\\onedrive") {
+            tags.push("OneDrive");
+        }
+        if lc.contains("\\pictures") {
+            tags.push("Pictures");
+        }
+        if !tags.is_empty() {
+            let leaf = path.trim_end_matches('\\').rsplit(['\\', '/']).next().unwrap_or("dir");
+            flagged_dirs.push(format!("{leaf} [{}]", tags.join(",")));
+        }
+    }
+
+    let mut issues: Vec<&str> = Vec::new();
+    if pending_rec { issues.push("pending_recovery"); }
+    if hosts_mark { issues.push("hosts_markers"); }
+    if dead_proxy { issues.push("dead_wininet_proxy"); }
+    if wh_loop { issues.push("winhttp_loopback"); }
+    if autodoh_lock { issues.push("autodoh_locked"); }
+    if stale_pol { issues.push("stale_policies"); }
+    if orphan_q > 0 { issues.push("orphan_v5_quarantine"); }
+    if apps_com == 0 { issues.push("apps_folder_com_empty"); }
+
+    println!("FLOCK 5.4.0 --doctor (read-only)");
+    println!("  env: elevated={elevated} dpi={dpi} ({scale_pct}%)");
+    println!("  cfg: autolock={autolock} capture_block={capture_block} hard_enc={hard_enc} overlay={overlay} shield_sync={shield_sync}");
+    println!("  shield: apps={apps_en}/{} sites={sites_en}/{} strict_ip={strict_ip} strict_pol={strict_pol} listener={listener} apps_folder_com={apps_com}", apps.len(), sites.len());
+    println!("  drift: pending_recovery={pending_rec} hosts_markers={hosts_mark} dead_wininet_proxy={dead_proxy} winhttp_loopback={wh_loop} autodoh_locked={autodoh_lock} stale_policies={stale_pol}");
+    println!("  vault: guarded_dirs={} (sealed={sealed_cnt}, unlocked={unsealed_cnt}) orphan_v5_q={orphan_q}", guarded.len());
+    if !flagged_dirs.is_empty() {
+        println!("  gallery_or_cloud_hints: {}", flagged_dirs.join(", "));
+    }
+    if issues.is_empty() {
+        println!("VERDICT: HEALTHY");
+    } else {
+        println!("VERDICT: ATTENTION ({})", issues.join(", "));
+    }
+    0
+}
+
 fn print_help() {
     println!(
-        "FLOCK 5.3.0 (native, rust, win32, L0-L9 + Side HUD)
+        "FLOCK 5.4.0 (native, rust, win32, L0-L9 + Side HUD)
+  flock --doctor                           read-only health, drift, COM & OneDrive check
   flock [--guard]                          open GUI or start background tray guard
   flock vault init --main <pw> --decoy <pw> [--slot-mb 4] [--argon-mib 64] [--vault <path>]
   flock vault list -p <pw> [--vault <path>]

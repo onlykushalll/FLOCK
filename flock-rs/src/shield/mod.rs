@@ -11,4 +11,6 @@ pub mod net_filter;
 #[allow(dead_code)]
 pub mod notif_guard;
 #[allow(dead_code)]
+pub mod reconciler;
+#[allow(dead_code)]
 pub mod wfp_guard;
