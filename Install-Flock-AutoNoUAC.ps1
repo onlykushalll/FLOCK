@@ -377,7 +377,7 @@ Write-Host 'Flock Notes removed cleanly. User vault in %LOCALAPPDATA%\FLOCK was 
 & $IcaclsExe $UninstHelper /reset /L /Q | Out-Null
 
 $ProdVer = ([System.Diagnostics.FileVersionInfo]::GetVersionInfo($InstallExe).ProductVersion)
-if (-not $ProdVer) { $ProdVer = '5.2.1' }
+if (-not $ProdVer) { $ProdVer = '5.3.0' }
 $UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FlockNotes'
 New-Item -Path $UninstallKey -Force | Out-Null
 Set-ItemProperty -Path $UninstallKey -Name 'DisplayName' -Value 'Flock Notes'

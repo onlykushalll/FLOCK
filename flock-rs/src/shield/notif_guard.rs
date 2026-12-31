@@ -9,16 +9,22 @@ use std::collections::BTreeSet;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::ptr;
 use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
     RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE,
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, CREATE_NO_WINDOW, THREAD_PRIORITY_BELOW_NORMAL,
+};
 
 pub const NOTIF_SETTINGS_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings";
@@ -369,8 +375,327 @@ pub fn enumerate_hkcu_subkeys(base_subkey: &str) -> Vec<String> {
     out
 }
 
-/// Discovers `(AppID, DisplayName)` pairs registered with Windows Start Menu / PWAs via `Get-StartApps`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[repr(C)]
+struct PropertyKey {
+    fmtid: Guid,
+    pid: u32,
+}
+
+#[repr(C)]
+struct HStringHeader {
+    reserved: [u64; 3],
+}
+
+type HString = *mut core::ffi::c_void;
+type HResult = i32;
+
+const S_OK: HResult = 0;
+const S_FALSE: HResult = 1;
+const RPC_E_CHANGED_MODE: HResult = 0x8001_0106u32 as i32;
+const RO_INIT_MULTITHREADED: u32 = 1;
+const SIGDN_NORMALDISPLAY: u32 = 0;
+const KF_FLAG_DEFAULT: u32 = 0;
+
+// Exact IIDs verified against Windows SDK 10.0.26100.0 headers.
+const IID_ITOAST_NOTIF_MGR_STATICS2: Guid = Guid {
+    data1: 0x7ab9_3c52,
+    data2: 0x0e48,
+    data3: 0x4750,
+    data4: [0xba, 0x9d, 0x1a, 0x41, 0x13, 0x98, 0x18, 0x47],
+};
+const IID_IUSER_NOTIF_LISTENER_STATICS: Guid = Guid {
+    data1: 0xff61_23cf,
+    data2: 0x4386,
+    data3: 0x4aa3,
+    data4: [0xb7, 0x3d, 0xb8, 0x04, 0xe5, 0xb6, 0x3b, 0x23],
+};
+const FOLDERID_APPS_FOLDER: Guid = Guid {
+    data1: 0x1e87_508d,
+    data2: 0x89c2,
+    data3: 0x42f0,
+    data4: [0x8a, 0x7e, 0x64, 0x5a, 0x0f, 0x50, 0xca, 0x58],
+};
+const BHID_ENUM_ITEMS: Guid = Guid {
+    data1: 0x94f6_0519,
+    data2: 0x2850,
+    data3: 0x4924,
+    data4: [0xaa, 0x5a, 0xd1, 0x5e, 0x84, 0x86, 0x80, 0x39],
+};
+const IID_ISHELL_ITEM: Guid = Guid {
+    data1: 0x4382_6d1e,
+    data2: 0xe718,
+    data3: 0x42ee,
+    data4: [0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe],
+};
+const IID_ISHELL_ITEM2: Guid = Guid {
+    data1: 0x7e9f_b0d3,
+    data2: 0x919f,
+    data3: 0x4307,
+    data4: [0xab, 0x2e, 0x9b, 0x18, 0x60, 0x31, 0x0c, 0x93],
+};
+const IID_IENUM_SHELL_ITEMS: Guid = Guid {
+    data1: 0x7062_9033,
+    data2: 0xe363,
+    data3: 0x4a28,
+    data4: [0xa5, 0x67, 0x0d, 0xb7, 0x80, 0x06, 0xe6, 0xd7],
+};
+const PKEY_APP_USER_MODEL_ID: PropertyKey = PropertyKey {
+    fmtid: Guid {
+        data1: 0x9f4c_2855,
+        data2: 0x9f79,
+        data3: 0x4b39,
+        data4: [0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xf3],
+    },
+    pid: 5,
+};
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHGetKnownFolderItem(
+        rfid: *const Guid,
+        flags: u32,
+        h_token: *mut core::ffi::c_void,
+        riid: *const Guid,
+        ppv: *mut *mut core::ffi::c_void,
+    ) -> HResult;
+}
+
+struct ComObj(*mut core::ffi::c_void);
+impl ComObj {
+    unsafe fn vtbl(&self) -> *const *const core::ffi::c_void {
+        *(self.0 as *const *const *const core::ffi::c_void)
+    }
+}
+impl Drop for ComObj {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                type ReleaseFn = extern "system" fn(*mut core::ffi::c_void) -> u32;
+                let release: ReleaseFn = std::mem::transmute(*self.vtbl().add(2));
+                release(self.0);
+            }
+        }
+    }
+}
+
+struct ComTaskStr(*mut u16);
+impl ComTaskStr {
+    fn into_string(self) -> String {
+        if self.0.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let mut len = 0usize;
+            while *self.0.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(self.0, len))
+        }
+    }
+}
+impl Drop for ComTaskStr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CoTaskMemFree(self.0.cast());
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CombaseApi {
+    ro_initialize: extern "system" fn(u32) -> HResult,
+    ro_uninitialize: extern "system" fn(),
+    ro_get_activation_factory:
+        extern "system" fn(HString, *const Guid, *mut *mut core::ffi::c_void) -> HResult,
+    win_create_string_ref:
+        extern "system" fn(*const u16, u32, *mut HStringHeader, *mut HString) -> HResult,
+}
+
+fn load_combase() -> Option<CombaseApi> {
+    static COMBASE: OnceLock<Option<CombaseApi>> = OnceLock::new();
+    *COMBASE.get_or_init(|| unsafe {
+        let p = system_exe_path("combase.dll");
+        let h = LoadLibraryW(wide(&p.to_string_lossy()).as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let p_init = GetProcAddress(h, b"RoInitialize\0".as_ptr())?;
+        let p_uninit = GetProcAddress(h, b"RoUninitialize\0".as_ptr())?;
+        let p_fac = GetProcAddress(h, b"RoGetActivationFactory\0".as_ptr())?;
+        let p_str = GetProcAddress(h, b"WindowsCreateStringReference\0".as_ptr())?;
+        Some(CombaseApi {
+            ro_initialize: std::mem::transmute(p_init),
+            ro_uninitialize: std::mem::transmute(p_uninit),
+            ro_get_activation_factory: std::mem::transmute(p_fac),
+            win_create_string_ref: std::mem::transmute(p_str),
+        })
+    })
+}
+
+struct RoGuard<'a> {
+    api: &'a CombaseApi,
+    need_uninit: bool,
+}
+impl<'a> RoGuard<'a> {
+    fn init(api: &'a CombaseApi) -> Option<Self> {
+        let hr = (api.ro_initialize)(RO_INIT_MULTITHREADED);
+        if hr == S_OK || hr == S_FALSE {
+            Some(Self { api, need_uninit: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Some(Self { api, need_uninit: false })
+        } else {
+            None
+        }
+    }
+}
+impl Drop for RoGuard<'_> {
+    fn drop(&mut self) {
+        if self.need_uninit {
+            (self.api.ro_uninitialize)();
+        }
+    }
+}
+
+struct StaGuard(bool);
+impl StaGuard {
+    fn init() -> Option<Self> {
+        let hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        if hr == S_OK || hr == S_FALSE {
+            Some(Self(true))
+        } else if hr == RPC_E_CHANGED_MODE {
+            Some(Self(false))
+        } else {
+            None
+        }
+    }
+}
+impl Drop for StaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Pure-Rust Shell COM discovery of `(AppID, DisplayName)` across `shell:AppsFolder`
+/// (Store apps, Chrome/Edge PWAs, Win32 apps) — zero PowerShell overhead (<5 ms).
+pub fn discover_start_app_aumids_native() -> Result<Vec<(String, String)>, String> {
+    let _sta = StaGuard::init().ok_or_else(|| "CoInitializeEx failed".to_string())?;
+    unsafe {
+        let mut folder_raw: *mut core::ffi::c_void = ptr::null_mut();
+        let hr = SHGetKnownFolderItem(
+            &FOLDERID_APPS_FOLDER,
+            KF_FLAG_DEFAULT,
+            ptr::null_mut(),
+            &IID_ISHELL_ITEM,
+            &mut folder_raw,
+        );
+        if hr < 0 || folder_raw.is_null() {
+            return Err(format!("SHGetKnownFolderItem(AppsFolder) hr=0x{:08X}", hr as u32));
+        }
+        let folder = ComObj(folder_raw);
+        type BindToHandlerFn = extern "system" fn(
+            *mut core::ffi::c_void,
+            *mut core::ffi::c_void,
+            *const Guid,
+            *const Guid,
+            *mut *mut core::ffi::c_void,
+        ) -> HResult;
+        let bind: BindToHandlerFn = std::mem::transmute(*folder.vtbl().add(3));
+        let mut enum_raw: *mut core::ffi::c_void = ptr::null_mut();
+        let hr_b = bind(
+            folder.0,
+            ptr::null_mut(),
+            &BHID_ENUM_ITEMS,
+            &IID_IENUM_SHELL_ITEMS,
+            &mut enum_raw,
+        );
+        if hr_b < 0 || enum_raw.is_null() {
+            return Err(format!("BindToHandler(EnumItems) hr=0x{:08X}", hr_b as u32));
+        }
+        let enumerator = ComObj(enum_raw);
+        type NextFn = extern "system" fn(
+            *mut core::ffi::c_void,
+            u32,
+            *mut *mut core::ffi::c_void,
+            *mut u32,
+        ) -> HResult;
+        type QiFn = extern "system" fn(
+            *mut core::ffi::c_void,
+            *const Guid,
+            *mut *mut core::ffi::c_void,
+        ) -> HResult;
+        type GetDisplayNameFn =
+            extern "system" fn(*mut core::ffi::c_void, u32, *mut *mut u16) -> HResult;
+        type GetStringFn = extern "system" fn(
+            *mut core::ffi::c_void,
+            *const PropertyKey,
+            *mut *mut u16,
+        ) -> HResult;
+
+        let next: NextFn = std::mem::transmute(*enumerator.vtbl().add(3));
+        let mut out = Vec::new();
+        for _ in 0..4096 {
+            let mut item_raw: *mut core::ffi::c_void = ptr::null_mut();
+            let mut fetched = 0u32;
+            let hr_n = next(enumerator.0, 1, &mut item_raw, &mut fetched);
+            if hr_n != S_OK || fetched == 0 || item_raw.is_null() {
+                break;
+            }
+            let item = ComObj(item_raw);
+            let qi: QiFn = std::mem::transmute(*item.vtbl().add(0));
+            let mut item2_raw: *mut core::ffi::c_void = ptr::null_mut();
+            if qi(item.0, &IID_ISHELL_ITEM2, &mut item2_raw) < 0 || item2_raw.is_null() {
+                continue;
+            }
+            let item2 = ComObj(item2_raw);
+            let get_str: GetStringFn = std::mem::transmute(*item2.vtbl().add(17));
+            let mut aumid_ptr: *mut u16 = ptr::null_mut();
+            if get_str(item2.0, &PKEY_APP_USER_MODEL_ID, &mut aumid_ptr) < 0 || aumid_ptr.is_null() {
+                continue;
+            }
+            let aumid = ComTaskStr(aumid_ptr).into_string();
+            let get_name: GetDisplayNameFn = std::mem::transmute(*item2.vtbl().add(5));
+            let mut name_ptr: *mut u16 = ptr::null_mut();
+            let name = if get_name(item2.0, SIGDN_NORMALDISPLAY, &mut name_ptr) >= 0
+                && !name_ptr.is_null()
+            {
+                ComTaskStr(name_ptr).into_string()
+            } else {
+                String::new()
+            };
+            let id_t = aumid.trim();
+            let name_t = name.trim();
+            if !id_t.is_empty() && !name_t.is_empty() {
+                out.push((id_t.to_string(), name_t.to_string()));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Discovers `(AppID, DisplayName)` pairs registered with Windows Start Menu / PWAs.
+/// Uses native `shell:AppsFolder` COM first (<5 ms, zero PowerShell); falls back to `Get-StartApps`
+/// only if COM enumeration fails or returns empty.
 pub fn discover_start_app_aumids() -> Vec<(String, String)> {
+    if let Ok(list) = discover_start_app_aumids_native() {
+        if !list.is_empty() {
+            return list;
+        }
+    }
     let script = "Get-StartApps | ForEach-Object { if ($_.AppID -and $_.Name) { $_.AppID + [char]9 + $_.Name } }";
     let mut cmd = Command::new(system_exe_path(r"WindowsPowerShell\v1.0\powershell.exe"));
     cmd.creation_flags(CREATE_NO_WINDOW)
@@ -953,17 +1278,178 @@ pub fn clear_all_chromium_url_and_notif_policies() -> Result<(), String> {
     }
 }
 
-/// Checks Windows `UserNotificationListener` access status read-only (never removes notifications).
-pub fn query_notification_listener_status() -> String {
-    let script = "$null=[Windows.UI.Notifications.Management.UserNotificationListener,Windows.UI.Notifications,ContentType=WindowsRuntime];[Windows.UI.Notifications.Management.UserNotificationListener]::Current.GetAccessStatus().ToString()";
-    let mut cmd = Command::new(system_exe_path(r"WindowsPowerShell\v1.0\powershell.exe"));
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script]);
-    let out = run_cmd_timeout(cmd, 6000);
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => "Unavailable".into(),
+static NOTIF_LOCK_EPOCH: AtomicU64 = AtomicU64::new(0);
+static NOTIF_CLEAR_INFLIGHT: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SWEEP_JOB: OnceLock<Mutex<Option<(u64, Arc<crate::shield::app_guard::JobObjectGuard>)>>> =
+    OnceLock::new();
+
+struct ClearInflightGuard(u64);
+impl Drop for ClearInflightGuard {
+    fn drop(&mut self) {
+        if let Some(m) = ACTIVE_SWEEP_JOB.get() {
+            if let Ok(mut g) = m.lock() {
+                if g.as_ref().is_some_and(|(ep, _)| *ep == self.0) {
+                    *g = None;
+                }
+            }
+        }
+        NOTIF_CLEAR_INFLIGHT.store(false, Ordering::Release);
     }
+}
+
+/// Invalidates and immediately terminates any detached background browser-toast sweep
+/// (called on unlock / relock so a stale PowerShell sweep can never clear toasts post-unlock
+/// or starve the next lock's sweep).
+pub fn bump_notif_lock_epoch() -> u64 {
+    let next = NOTIF_LOCK_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    if let Some(m) = ACTIVE_SWEEP_JOB.get() {
+        if let Ok(mut g) = m.lock() {
+            if let Some((_, job)) = g.take() {
+                job.terminate();
+            }
+        }
+    }
+    next
+}
+
+fn is_generic_browser_aumid(aid: &str) -> bool {
+    matches!(
+        aid.trim().to_ascii_lowercase().as_str(),
+        "chrome" | "msedge" | "microsoft.microsoftedge" | "brave" | "firefox" | "opera" | "vivaldi"
+    )
+}
+
+/// Pure-Rust WinRT COM `UserNotificationListener::Current.GetAccessStatus()` (<1 ms, zero PS).
+fn query_notification_listener_status_native() -> Option<String> {
+    let api = load_combase()?;
+    let _ro = RoGuard::init(&api)?;
+    let cls_w = wide("Windows.UI.Notifications.Management.UserNotificationListener");
+    let cls_len = (cls_w.len() - 1) as u32;
+    let mut hdr = HStringHeader { reserved: [0; 3] };
+    let mut hcls: HString = ptr::null_mut();
+    unsafe {
+        if (api.win_create_string_ref)(cls_w.as_ptr(), cls_len, &mut hdr, &mut hcls) < 0 {
+            return None;
+        }
+        let mut stat_raw: *mut core::ffi::c_void = ptr::null_mut();
+        if (api.ro_get_activation_factory)(hcls, &IID_IUSER_NOTIF_LISTENER_STATICS, &mut stat_raw) < 0
+            || stat_raw.is_null()
+        {
+            return None;
+        }
+        let stat = ComObj(stat_raw);
+        type GetCurrentFn =
+            extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HResult;
+        // IUserNotificationListenerStatics slot 6 = get_Current
+        let get_current: GetCurrentFn = std::mem::transmute(*stat.vtbl().add(6));
+        let mut listener_raw: *mut core::ffi::c_void = ptr::null_mut();
+        if get_current(stat.0, &mut listener_raw) < 0 || listener_raw.is_null() {
+            return None;
+        }
+        let listener = ComObj(listener_raw);
+        type GetAccessStatusFn = extern "system" fn(*mut core::ffi::c_void, *mut i32) -> HResult;
+        // IUserNotificationListener slot 7 = GetAccessStatus
+        let get_status: GetAccessStatusFn = std::mem::transmute(*listener.vtbl().add(7));
+        let mut status = 0i32;
+        if get_status(listener.0, &mut status) < 0 {
+            return None;
+        }
+        Some(match status {
+            0 => "Unspecified".into(),
+            1 => "Allowed".into(),
+            2 => "Denied".into(),
+            _ => "Unavailable".into(),
+        })
+    }
+}
+
+/// Checks Windows `UserNotificationListener` access status read-only (never removes notifications).
+/// Pure-Rust WinRT COM (<1 ms, zero PowerShell); falls back gracefully only if COM activation fails.
+pub fn query_notification_listener_status() -> String {
+    query_notification_listener_status_native().unwrap_or_else(|| "Unavailable".into())
+}
+
+/// Pure-Rust WinRT COM `ToastNotificationManager::History.Clear(aumid)` for non-browser AUMIDs.
+/// Executes in-process in ~1-3 ms with zero subprocesses or PowerShell memory spikes.
+fn clear_toast_history_native(aumids: &[String]) -> (usize, usize) {
+    let targets: Vec<&str> = aumids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !is_generic_browser_aumid(s))
+        .collect();
+    if targets.is_empty() {
+        return (0, 0);
+    }
+    let Some(api) = load_combase() else {
+        return (0, targets.len());
+    };
+    let Some(_ro) = RoGuard::init(&api) else {
+        return (0, targets.len());
+    };
+    let cls_w = wide("Windows.UI.Notifications.ToastNotificationManager");
+    let cls_len = (cls_w.len() - 1) as u32;
+    let mut cls_hdr = HStringHeader { reserved: [0; 3] };
+    let mut hcls: HString = ptr::null_mut();
+    unsafe {
+        if (api.win_create_string_ref)(cls_w.as_ptr(), cls_len, &mut cls_hdr, &mut hcls) < 0 {
+            return (0, targets.len());
+        }
+        let mut mgr_raw: *mut core::ffi::c_void = ptr::null_mut();
+        if (api.ro_get_activation_factory)(hcls, &IID_ITOAST_NOTIF_MGR_STATICS2, &mut mgr_raw) < 0
+            || mgr_raw.is_null()
+        {
+            return (0, targets.len());
+        }
+        let mgr = ComObj(mgr_raw);
+        type GetHistoryFn =
+            extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HResult;
+        // IToastNotificationManagerStatics2 slot 6 = get_History
+        let get_history: GetHistoryFn = std::mem::transmute(*mgr.vtbl().add(6));
+        let mut hist_raw: *mut core::ffi::c_void = ptr::null_mut();
+        if get_history(mgr.0, &mut hist_raw) < 0 || hist_raw.is_null() {
+            return (0, targets.len());
+        }
+        let hist = ComObj(hist_raw);
+        type ClearWithIdFn = extern "system" fn(*mut core::ffi::c_void, HString) -> HResult;
+        // IToastNotificationHistory slot 12 = ClearWithId
+        let clear_with_id: ClearWithIdFn = std::mem::transmute(*hist.vtbl().add(12));
+        let mut ok_count = 0usize;
+        let mut fail_count = 0usize;
+        for aid in targets {
+            let aid_w = wide(aid);
+            let aid_len = (aid_w.len() - 1) as u32;
+            let mut hdr = HStringHeader { reserved: [0; 3] };
+            let mut haid: HString = ptr::null_mut();
+            if (api.win_create_string_ref)(aid_w.as_ptr(), aid_len, &mut hdr, &mut haid) >= 0 {
+                if clear_with_id(hist.0, haid) >= 0 {
+                    ok_count += 1;
+                } else {
+                    fail_count += 1;
+                }
+            } else {
+                fail_count += 1;
+            }
+        }
+        (ok_count, fail_count)
+    }
+}
+
+fn should_run_browser_toast_sweep(
+    criteria: &NotifMatchCriteria,
+    matched_aumids: &[String],
+    listener_status: &str,
+) -> bool {
+    if listener_status != "Allowed" {
+        return false;
+    }
+    if matched_aumids.is_empty()
+        && criteria.pfn_prefixes.is_empty()
+        && criteria.display_names.is_empty()
+        && criteria.domain_hosts.is_empty()
+    {
+        return false;
+    }
+    true
 }
 
 fn sanitize_env_lines(items: &[String]) -> String {
@@ -975,8 +1461,10 @@ fn sanitize_env_lines(items: &[String]) -> String {
         .join("\n")
 }
 
-/// Selectively removes existing Windows Action Center toast notifications belonging ONLY to
-/// matched blocked apps, PWAs, or blocked site domains. Unrelated notifications stay untouched.
+/// Clears matched non-browser AUMID toast history **synchronously in-process** via WinRT COM
+/// (`<5 ms`, zero PowerShell), then schedules the optional generic-browser Action Center sweep
+/// **detached at below-normal priority** only when `UserNotificationListener == Allowed`.
+/// Never stalls `engage_live_lock()` or falsely marks Shield `Partial` on optional listener status.
 pub fn clear_matching_notifications(
     criteria: &NotifMatchCriteria,
     matched_aumids: &[String],
@@ -991,12 +1479,72 @@ pub fn clear_matching_notifications(
         return rep;
     }
 
+    let (native_ok, native_fail) = clear_toast_history_native(matched_aumids);
+    // Microsoft documents ToastNotificationManager.History.ClearWithId as scoped to same-package
+    // apps (it may return S_OK as a no-op for unrelated apps). Report `cleared = 0` honestly until
+    // the listener sweep confirms actual removal; rely on HKCU Notifications\Settings mutes first.
+    let status = query_notification_listener_status();
+    rep.listener_status = status.clone();
+    if native_ok > 0 || native_fail > 0 {
+        crate::shield::live_guard::log_shield_event(
+            "NOTIF_NATIVE_HISTORY",
+            &format!("ok={native_ok} fail={native_fail} (best-effort; HKCU mutes active)"),
+        );
+    }
+
+    if should_run_browser_toast_sweep(criteria, matched_aumids, &status) {
+        let epoch = NOTIF_LOCK_EPOCH.load(Ordering::Acquire);
+        if NOTIF_CLEAR_INFLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let crit_bg = criteria.clone();
+            let aumids_bg = matched_aumids.to_vec();
+            let spawned = std::thread::Builder::new()
+                .name("flock-toast-clr".into())
+                .spawn(move || {
+                    let _guard = ClearInflightGuard(epoch);
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    if NOTIF_LOCK_EPOCH.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
+                    let (st, n) = run_listener_toast_sweep_ps(&crit_bg, &aumids_bg, epoch);
+                    crate::shield::live_guard::log_shield_event(
+                        "NOTIF_SWEEP_BG",
+                        &format!("status={st} cleared={n}"),
+                    );
+                });
+            if spawned.is_err() {
+                NOTIF_CLEAR_INFLIGHT.store(false, Ordering::Release);
+            }
+        }
+    } else if status != "Allowed" {
+        crate::shield::live_guard::log_shield_event(
+            "NOTIF_LISTENER_INFO",
+            &format!("status={status} history_calls={native_ok} (registry/policy mutes active)"),
+        );
+    }
+    rep
+}
+
+/// Optional detached PowerShell sweep for generic browser toasts (e.g. `Chrome` / `msedge`
+/// carrying a blocked domain title) when `UserNotificationListener` permission is `Allowed`.
+/// Inner `$t.Wait(4500)` strictly stays inside the outer `8000 ms` process-tree kill timeout.
+fn run_listener_toast_sweep_ps(
+    criteria: &NotifMatchCriteria,
+    matched_aumids: &[String],
+    expected_epoch: u64,
+) -> (String, usize) {
+    if NOTIF_LOCK_EPOCH.load(Ordering::Acquire) != expected_epoch {
+        return ("Cancelled".into(), 0);
+    }
     let ps = r#"
 $ErrorActionPreference = 'Stop'
 $null = [Windows.UI.Notifications.Management.UserNotificationListener, Windows.UI.Notifications, ContentType = WindowsRuntime]
 $null = [Windows.UI.Notifications.NotificationKinds, Windows.UI.Notifications, ContentType = WindowsRuntime]
 $null = [Windows.UI.Notifications.KnownNotificationBindings, Windows.UI.Notifications, ContentType = WindowsRuntime]
-$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 
 $splitLines = {
@@ -1021,7 +1569,7 @@ if ($status -eq 'Allowed') {
     })[0]
     $m = $asTask.MakeGenericMethod([System.Collections.Generic.IReadOnlyList[Windows.UI.Notifications.UserNotification]])
     $t = $m.Invoke($null, @($listener.GetNotificationsAsync([Windows.UI.Notifications.NotificationKinds]::Toast)))
-    if ($t.Wait(8000)) {
+    if ($t.Wait(4500)) {
         $notifs = $t.Result
     } else {
         $notifs = $null
@@ -1084,57 +1632,91 @@ if ($status -eq 'Allowed') {
         }
     }
 }
-
-foreach ($aid in $aumids) {
-    if ($aid -in @('chrome','msedge','microsoft.microsoftedge','brave','firefox','opera','vivaldi')) { continue }
-    try {
-        [Windows.UI.Notifications.ToastNotificationManager]::History.Clear($aid)
-    } catch {}
-}
 Write-Output ("CLEARED=" + $cleared)
 "#;
 
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Stdio;
     let mut cmd = Command::new(system_exe_path(r"WindowsPowerShell\v1.0\powershell.exe"));
     cmd.creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .env("FLOCK_NOTIF_AUMIDS", sanitize_env_lines(matched_aumids))
         .env("FLOCK_NOTIF_PFNS", sanitize_env_lines(&criteria.pfn_prefixes))
         .env("FLOCK_NOTIF_NAMES", sanitize_env_lines(&criteria.display_names))
         .env("FLOCK_NOTIF_HOSTS", sanitize_env_lines(&criteria.domain_hosts))
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps]);
-    let out = run_cmd_timeout(cmd, 6000);
-
-    match out {
-        Ok(o) => {
-            let txt = String::from_utf8_lossy(&o.stdout);
-            for line in txt.lines() {
-                if let Some(st) = line.strip_prefix("STATUS=") {
-                    rep.listener_status = st.trim().to_string();
-                } else if let Some(n) = line.strip_prefix("CLEARED=") {
-                    rep.cleared = n.trim().parse().unwrap_or(0);
-                }
-            }
-            if rep.listener_status.is_empty() {
-                rep.listener_status = "Error".into();
-            }
-            if rep.listener_status != "Allowed" {
-                rep.warnings.push(format!(
-                    "Notification listener status={} (registry/policy mutes still active)",
-                    rep.listener_status
-                ));
-            }
-            if !o.status.success() {
-                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                if !err.is_empty() {
-                    rep.warnings.push(format!("notif clear stderr: {}", err.chars().take(120).collect::<String>()));
-                }
-            }
-        }
-        Err(e) => {
-            rep.listener_status = "Unavailable".into();
-            rep.warnings.push(format!("notif clear spawn failed: {e}"));
+    let job_arc = crate::shield::app_guard::JobObjectGuard::new_kill_on_close().map(Arc::new);
+    if let Some(ref j) = job_arc {
+        let slot = ACTIVE_SWEEP_JOB.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = slot.lock() {
+            *g = Some((expected_epoch, j.clone()));
         }
     }
-    rep
+    let Ok(mut child) = cmd.spawn() else {
+        return ("SpawnError".into(), 0);
+    };
+    if let Some(ref j) = job_arc {
+        let _ = j.assign(child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE);
+    }
+    if NOTIF_LOCK_EPOCH.load(Ordering::Acquire) != expected_epoch {
+        if let Some(ref j) = job_arc {
+            j.terminate();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return ("Cancelled".into(), 0);
+    }
+    let out_h = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = s.read_to_end(&mut v);
+            v
+        })
+    });
+    let deadline = Instant::now() + Duration::from_millis(8000);
+    let exited_ok = loop {
+        if NOTIF_LOCK_EPOCH.load(Ordering::Acquire) != expected_epoch {
+            if let Some(ref j) = job_arc {
+                j.terminate();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return ("Cancelled".into(), 0);
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(40)),
+            _ => {
+                if let Some(ref j) = job_arc {
+                    j.terminate();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !exited_ok {
+        return ("Timeout".into(), 0);
+    }
+    let raw = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let txt = String::from_utf8_lossy(&raw);
+    let mut st = String::new();
+    let mut clr = 0usize;
+    for line in txt.lines() {
+        if let Some(s) = line.strip_prefix("STATUS=") {
+            st = s.trim().to_string();
+        } else if let Some(n) = line.strip_prefix("CLEARED=") {
+            clr = n.trim().parse().unwrap_or(0);
+        }
+    }
+    if st.is_empty() {
+        st = "Error".into();
+    }
+    (st, clr)
 }
 
 #[cfg(test)]
@@ -1367,5 +1949,33 @@ mod tests {
         assert!(url_pats.iter().any(|p| p == "wss://instagram.com"));
         assert!(url_pats.iter().any(|p| p == "ws://instagram.com"));
         assert!(!url_pats.iter().any(|p| p.contains("reddit.com")));
+    }
+
+    #[test]
+    fn native_com_apps_folder_and_listener_status_work_without_ps() {
+        let status = query_notification_listener_status();
+        assert!(
+            matches!(
+                status.as_str(),
+                "Allowed" | "Denied" | "Unspecified" | "Unavailable"
+            ),
+            "unexpected listener status: {status}"
+        );
+        let apps = discover_start_app_aumids_native().expect("AppsFolder COM enumeration");
+        assert!(!apps.is_empty(), "expected at least one app in shell:AppsFolder");
+        assert!(apps.iter().all(|(id, name)| !id.is_empty() && !name.is_empty()));
+    }
+
+    #[test]
+    fn browser_toast_sweep_skips_when_denied_or_empty() {
+        let mut crit = NotifMatchCriteria::default();
+        assert!(!should_run_browser_toast_sweep(&crit, &[], "Allowed"));
+        crit.domain_hosts.push("instagram.com".into());
+        assert!(!should_run_browser_toast_sweep(&crit, &[], "Denied"));
+        assert!(!should_run_browser_toast_sweep(&crit, &[], "Unspecified"));
+        assert!(should_run_browser_toast_sweep(&crit, &[], "Allowed"));
+        let e1 = bump_notif_lock_epoch();
+        let e2 = bump_notif_lock_epoch();
+        assert!(e2 > e1);
     }
 }

@@ -1056,7 +1056,7 @@ unsafe fn dacl_has_everyone_deny(
     false
 }
 
-fn apply_ntfs_acl_deny(
+pub(crate) fn apply_ntfs_acl_deny(
     path: &Path,
     access_mask: u32,
     inheritance: ACE_FLAGS,
@@ -1129,7 +1129,7 @@ fn apply_ntfs_acl_deny(
     Ok(())
 }
 
-fn remove_ntfs_acl_deny(path: &Path) -> Result<(), String> {
+pub(crate) fn remove_ntfs_acl_deny(path: &Path) -> Result<(), String> {
     if is_reparse_point(path) {
         return Err(format!(
             "refusing to modify ACL on reparse point: {}",
@@ -1211,6 +1211,35 @@ fn remove_ntfs_acl_deny(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn has_explicit_everyone_deny(path: &Path, required_mask: Option<u32>) -> bool {
+    if !path.exists() || is_link_reparse_point(path) {
+        return false;
+    }
+    let Ok(sid) = everyone_sid() else {
+        return false;
+    };
+    let w = wide_str(path);
+    let mut p_dacl: *mut ACL = ptr::null_mut();
+    let mut p_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut p_dacl,
+            ptr::null_mut(),
+            &mut p_sd,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return false;
+    }
+    let _sd_guard = LocalMemGuard(p_sd);
+    unsafe { dacl_has_everyone_deny(p_dacl, sid.0, true, required_mask, None) }
 }
 
 /// Applies inherited Windows NTFS Deny ACE (`Everyone:(OI)(CI)(F)`) in-process via `advapi32.dll`.
@@ -6026,12 +6055,6 @@ fn short_leaf_name(p: &str) -> &str {
 }
 
 fn purge_recent_in_dir(recent_dir: &Path, folder_p: &Path) {
-    if let Some(name) = folder_p.file_name().and_then(|n| n.to_str()) {
-        let lnk = recent_dir.join(format!("{name}.lnk"));
-        if lnk.is_file() && !is_reparse_point(&lnk) {
-            let _ = fs::remove_file(lnk);
-        }
-    }
     let folder_norm = norm_win_cmp_path(&folder_p.to_string_lossy());
     if folder_norm.is_empty() {
         return;
@@ -6067,6 +6090,50 @@ fn purge_recent_in_dir(recent_dir: &Path, folder_p: &Path) {
             }
         }
     }
+}
+
+fn purge_recent_file_in_dir(recent_dir: &Path, file_p: &Path) {
+    let file_norm = norm_win_cmp_path(&file_p.to_string_lossy());
+    if file_norm.is_empty() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(recent_dir) else {
+        return;
+    };
+    const MAX_LNK_BYTES: usize = 256 * 1024;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let is_lnk = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false);
+        if !is_lnk || !p.is_file() || is_reparse_point(&p) {
+            continue;
+        }
+        let Ok(f) = fs::File::open(&p) else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if f.take((MAX_LNK_BYTES as u64) + 1).read_to_end(&mut buf).is_err()
+            || buf.len() > MAX_LNK_BYTES
+        {
+            continue;
+        }
+        if let Some(target) = lnk_target_local_path(&buf) {
+            if norm_win_cmp_path(&target) == file_norm {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+fn purge_recent_file_shortcut(file_p: &Path) {
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return;
+    };
+    let recent_dir = PathBuf::from(appdata).join(r"Microsoft\Windows\Recent");
+    purge_recent_file_in_dir(&recent_dir, file_p);
 }
 
 fn purge_recent_folder_shortcut(folder_p: &Path) {
@@ -8395,6 +8462,7 @@ fn seal_single_file_v3_sink(
             staged_p.display()
         )
     })?;
+    purge_recent_file_shortcut(file_p);
     notify_explorer_dir(parent);
     Ok(orig_size)
 }
@@ -11635,7 +11703,11 @@ pub(crate) mod tests {
         let lnk_inside = recent.join("shot1.png.lnk");
         let lnk_sibling = recent.join("keep_sibling.png.lnk");
         let lnk_other = recent.join("work.docx.lnk");
-        fs::write(&lnk_folder, b"dummy").unwrap();
+        fs::write(
+            &lnk_folder,
+            build_test_lnk_utf16(&target_dir.to_string_lossy(), ""),
+        )
+        .unwrap();
         fs::write(
             &lnk_inside,
             build_test_lnk_utf16(&target_dir.to_string_lossy(), "shot1.png"),
@@ -11654,6 +11726,39 @@ pub(crate) mod tests {
         assert!(!lnk_inside.exists(), "inside-folder file lnk should be removed");
         assert!(lnk_sibling.exists(), "sibling prefix folder lnk must be preserved");
         assert!(lnk_other.exists(), "unrelated lnk must be preserved");
+
+        // Standalone file purge removes only the exact target file shortcut
+        let target_file = sibling_dir.join("secret.pdf");
+        let sibling_file = sibling_dir.join("secret.pdf.bak");
+        let lnk_file = recent.join("doc_alias.lnk");
+        let lnk_bak = recent.join("doc_bak.lnk");
+        fs::write(
+            &lnk_file,
+            build_test_lnk_utf16(&sibling_dir.to_string_lossy(), "secret.pdf"),
+        )
+        .unwrap();
+        fs::write(
+            &lnk_bak,
+            build_test_lnk_utf16(&sibling_dir.to_string_lossy(), "secret.pdf.bak"),
+        )
+        .unwrap();
+        purge_recent_file_in_dir(&recent, &target_file);
+        assert!(!lnk_file.exists(), "standalone locked file lnk must be removed");
+        assert!(lnk_bak.exists(), "similarly prefixed file lnk must be preserved");
+
+        // Same-name Photos.lnk pointing at a DIFFERENT directory must NOT be deleted.
+        let recent_decoy = base.join("RecentDecoy");
+        fs::create_dir_all(&recent_decoy).unwrap();
+        let lnk_same_name_other = recent_decoy.join("Photos.lnk");
+        fs::write(
+            &lnk_same_name_other,
+            build_test_lnk_utf16(r"D:\Family\Photos", ""),
+        )
+        .unwrap();
+        purge_recent_in_dir(&recent_decoy, &target_dir);
+        assert!(lnk_same_name_other.exists(), "same-name lnk for unrelated folder must be preserved");
+
+        let _ = sibling_file;
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -4,6 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
+#[cfg(test)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,9 +26,10 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, GetFileAttributesW, GetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -43,9 +45,11 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION,
+    TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_WRITE,
 };
+#[cfg(test)]
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_SHOW, WM_CLOSE,
@@ -103,10 +107,12 @@ struct JobObjectExtendedLimitInformation {
     peak_job_memory_used: usize,
 }
 
-struct JobObjectGuard(HANDLE);
+pub(crate) struct JobObjectGuard(HANDLE);
+unsafe impl Send for JobObjectGuard {}
+unsafe impl Sync for JobObjectGuard {}
 
 impl JobObjectGuard {
-    fn new_kill_on_close() -> Option<Self> {
+    pub(crate) fn new_kill_on_close() -> Option<Self> {
         const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
         const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
         let h = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
@@ -130,14 +136,14 @@ impl JobObjectGuard {
         Some(Self(h))
     }
 
-    fn assign(&self, proc_handle: HANDLE) -> bool {
+    pub(crate) fn assign(&self, proc_handle: HANDLE) -> bool {
         if !proc_handle.is_null() && proc_handle != INVALID_HANDLE_VALUE {
             return unsafe { AssignProcessToJobObject(self.0, proc_handle) != 0 };
         }
         false
     }
 
-    fn terminate(&self) {
+    pub(crate) fn terminate(&self) {
         unsafe {
             let _ = TerminateJobObject(self.0, 1);
         }
@@ -969,8 +975,9 @@ pub fn terminate_guarded_apps(apps: &[AppRuleDisplay], grace_ms: u32) -> AppClos
     close_and_terminate_pids(matched_pids, grace_ms)
 }
 
-/// Applies NTFS `DENY RX` (`FILE_EXECUTE` + read-data) to a Win32 executable so Windows blocks launch
-/// at `NtCreateFile` even when user-mode UI/service processes are closed.
+/// Applies NTFS `DENY FILE_READ_DATA | FILE_EXECUTE` (`0x21`) to a Win32 executable in-process
+/// via `advapi32.dll` (zero `icacls.exe` subprocess, locale-independent). Leaves `READ_CONTROL`
+/// untouched so DACL reads/removal during unlock always succeed even on SYSTEM-owned binaries.
 pub fn apply_deny_execute(exe_path: &Path) -> Result<(), String> {
     if !is_local_drive_abs_path(exe_path) || any_component_is_reparse_point(exe_path) {
         return Err(format!("refused unsafe or reparse executable path: {}", exe_path.display()));
@@ -985,19 +992,15 @@ pub fn apply_deny_execute(exe_path: &Path) -> Result<(), String> {
     if !exe_path.exists() {
         return Err(format!("missing executable: {}", exe_path.display()));
     }
-    let target = exe_path.to_string_lossy().to_string();
-    let mut cmd = Command::new(system_exe_path("icacls.exe"));
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .args([&target, "/deny", "*S-1-1-0:(RX)", "/Q", "/L"]);
-    let out = run_cmd_timeout(cmd, 4000).map_err(|e| format!("icacls deny: {e}"))?;
-    if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("icacls deny failed: {}", msg.trim()));
-    }
-    Ok(())
+    crate::legacy::apply_ntfs_acl_deny(
+        exe_path,
+        FILE_READ_DATA | FILE_EXECUTE,
+        NO_INHERITANCE,
+    )
+    .map_err(|e| format!("native acl deny: {e}"))
 }
 
-/// Removes `*S-1-1-0` (`Everyone`) explicit DENY ACEs from the target executable.
+/// Removes `*S-1-1-0` (`Everyone`) explicit DENY ACEs from the target executable in-process.
 pub fn remove_deny_execute(exe_path: &Path) -> Result<(), String> {
     if !is_local_drive_abs_path(exe_path) || any_component_is_reparse_point(exe_path) {
         return Err(format!("refused unsafe or reparse executable path: {}", exe_path.display()));
@@ -1005,29 +1008,17 @@ pub fn remove_deny_execute(exe_path: &Path) -> Result<(), String> {
     if !exe_path.exists() {
         return Ok(());
     }
-    let target = exe_path.to_string_lossy().to_string();
-    let mut cmd = Command::new(system_exe_path("icacls.exe"));
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .args([&target, "/remove:d", "*S-1-1-0", "/Q", "/L"]);
-    let out = run_cmd_timeout(cmd, 4000).map_err(|e| format!("icacls restore: {e}"))?;
-    if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("icacls restore failed: {}", msg.trim()));
-    }
-    Ok(())
+    crate::legacy::remove_ntfs_acl_deny(exe_path).map_err(|e| format!("native acl restore: {e}"))
 }
 
 pub fn query_deny_execute(exe_path: &Path) -> bool {
     if !exe_path.exists() || any_component_is_reparse_point(exe_path) {
         return false;
     }
-    let mut cmd = Command::new(system_exe_path("icacls.exe"));
-    cmd.creation_flags(CREATE_NO_WINDOW).arg(exe_path).arg("/L");
-    let Ok(out) = run_cmd_timeout(cmd, 3500) else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.contains("Everyone:(DENY)") || text.contains("*S-1-1-0:(DENY)")
+    crate::legacy::has_explicit_everyone_deny(
+        exe_path,
+        Some(FILE_READ_DATA | FILE_EXECUTE),
+    )
 }
 
 /// Spawns `cmd` inside a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with piped
@@ -1670,5 +1661,19 @@ mod tests {
         let err2 = run_cmd_timeout(tree_cmd, 300).expect_err("tree cmd must time out");
         assert_eq!(err2.kind(), std::io::ErrorKind::TimedOut);
         assert!(t0.elapsed() < std::time::Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn native_deny_execute_roundtrip_without_icacls() {
+        let tmp = std::env::temp_dir().join(format!("flock_deny_rx_{}.exe", std::process::id()));
+        std::fs::write(&tmp, b"dummy").unwrap();
+        assert!(!query_deny_execute(&tmp));
+        apply_deny_execute(&tmp).expect("native deny rx");
+        assert!(query_deny_execute(&tmp), "Everyone:(DENY)(RX) must be detected");
+        assert!(std::fs::read(&tmp).is_err(), "denied dummy exe must fail to read");
+        remove_deny_execute(&tmp).expect("native remove deny rx");
+        assert!(!query_deny_execute(&tmp), "deny ACE must be cleanly removed");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"dummy");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -26,11 +26,12 @@ use crate::shield::net_filter::{
 };
 use crate::shield::notif_guard::{
     apply_chromium_list_policies, apply_chromium_notif_block_policies, apply_notif_mute,
-    build_chromium_url_blocklist_patterns, clear_all_chromium_url_and_notif_policies,
-    clear_matching_notifications, discover_matching_aumids_cached, is_allowed_notif_policy_subkey,
-    is_safe_aumid, read_notif_setting_snapshot, restore_chromium_notif_block_policies,
-    restore_notif_setting, snapshot_chromium_list_policy, snapshot_chromium_notif_policy,
-    NotifPolicySnapshot, NotifSettingSnapshot, CHROMIUM_POLICY_SUBKEYS, NOTIF_SETTINGS_SUBKEY,
+    build_chromium_url_blocklist_patterns, bump_notif_lock_epoch,
+    clear_all_chromium_url_and_notif_policies, clear_matching_notifications,
+    discover_matching_aumids_cached, is_allowed_notif_policy_subkey, is_safe_aumid,
+    read_notif_setting_snapshot, restore_chromium_notif_block_policies, restore_notif_setting,
+    snapshot_chromium_list_policy, snapshot_chromium_notif_policy, NotifPolicySnapshot,
+    NotifSettingSnapshot, CHROMIUM_POLICY_SUBKEYS, NOTIF_SETTINGS_SUBKEY,
 };
 use crate::shield::wfp_guard::{discover_browser_binaries_for_wfp, WfpDynamicSession};
 use sha2::{Digest, Sha256};
@@ -1319,6 +1320,7 @@ pub fn engage_live_lock(
         return Err("Admin elevation (UAC) required before locking OS apps & websites".into());
     }
     let _ll_guard = LIVE_LOCK_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = bump_notif_lock_epoch();
     let t_start = std::time::Instant::now();
     let active_sites: Vec<SiteRuleDisplay> = sites.iter().filter(|s| s.enabled).cloned().collect();
     let has_active_apps = apps.iter().any(|a| a.enabled);
@@ -1639,7 +1641,8 @@ pub fn engage_live_lock(
         }
     }
 
-    // 3. Single Action Center toast clear LAST (avoids recurring PowerShell RAM spikes)
+    // 3. Native in-process WinRT toast history clear (<5 ms) + optional detached browser-toast sweep
+    let _ = bump_notif_lock_epoch();
     let clr_rep = clear_matching_notifications(&notif_criteria, &matched_aumids);
     report.notifs_cleared = clr_rep.cleared;
     for w in clr_rep.warnings {
@@ -1685,6 +1688,7 @@ pub fn release_live_lock(proxy: Option<&LoopbackFilterProxy>) -> Result<String, 
         return Err("Admin elevation (UAC) required to release OS locks & preserve recovery snapshot".into());
     }
     let _ll_guard = LIVE_LOCK_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = bump_notif_lock_epoch();
     let t_start = std::time::Instant::now();
     log_shield_event("UNLOCK_START", &format!("has_proxy={}", proxy.is_some()));
     let _ = set_process_dacl_hardened(false);

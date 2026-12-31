@@ -4,14 +4,16 @@ use crate::shield::domain_hash::{
     SiteRuleDisplay,
 };
 use crate::shield::wfp_guard::PUBLIC_DOH_RESOLVER_IPS;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::windows::io::AsRawSocket;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{GlobalFree, ERROR_NO_MORE_ITEMS};
@@ -36,6 +38,177 @@ extern "system" {
         lp_buffer: *const core::ffi::c_void,
         dw_buffer_length: u32,
     ) -> i32;
+}
+
+#[link(name = "ws2_32")]
+extern "system" {
+    fn WSAPoll(fd_array: *mut WsaPollFd, fds: u32, timeout_ms: i32) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WsaPollFd {
+    fd: usize,
+    events: i16,
+    revents: i16,
+}
+
+const POLL_RDNORM: i16 = 0x0100;
+const POLL_WRNORM: i16 = 0x0010;
+const POLL_ERR: i16 = 0x0001;
+const POLL_HUP: i16 = 0x0002;
+const POLL_NVAL: i16 = 0x0004;
+
+const DNS_CACHE_MAX: usize = 64;
+const DNS_POS_TTL: Duration = Duration::from_secs(60);
+const DNS_NEG_TTL: Duration = Duration::from_secs(10);
+const DNS_RESOLVE_TIMEOUT: Duration = Duration::from_millis(1500);
+const DNS_MAX_INFLIGHT: usize = 8;
+
+struct DnsCacheEntry {
+    addrs: Option<Vec<SocketAddr>>,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct DnsCache {
+    map: HashMap<(String, u16), DnsCacheEntry>,
+    waiters: HashMap<(String, u16), Vec<mpsc::SyncSender<Option<Vec<SocketAddr>>>>>,
+}
+
+impl DnsCache {
+    fn get(&mut self, key: &(String, u16), now: Instant) -> Option<Option<Vec<SocketAddr>>> {
+        if let Some(ent) = self.map.get(key) {
+            if ent.expires_at > now {
+                return Some(ent.addrs.clone());
+            }
+            self.map.remove(key);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: (String, u16), addrs: Option<Vec<SocketAddr>>, now: Instant) {
+        let ttl = if addrs.is_some() { DNS_POS_TTL } else { DNS_NEG_TTL };
+        if self.map.len() >= DNS_CACHE_MAX && !self.map.contains_key(&key) {
+            self.map.retain(|_, v| v.expires_at > now);
+            while self.map.len() >= DNS_CACHE_MAX {
+                let oldest = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    self.map.remove(&k);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.map.insert(
+            key,
+            DnsCacheEntry {
+                addrs,
+                expires_at: now + ttl,
+            },
+        );
+    }
+}
+
+static DNS_CACHE: OnceLock<Mutex<DnsCache>> = OnceLock::new();
+static DNS_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+struct DnsSlotGuard;
+impl Drop for DnsSlotGuard {
+    fn drop(&mut self) {
+        DNS_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn select_ordered_addrs(raw: Vec<SocketAddr>, self_port: u16) -> Vec<SocketAddr> {
+    let mut v4_addrs: Vec<SocketAddr> = Vec::with_capacity(2);
+    let mut v6_addrs: Vec<SocketAddr> = Vec::with_capacity(2);
+    for addr in raw {
+        if addr.port() == self_port && is_loopback_or_mapped(addr.ip()) {
+            return Vec::new();
+        }
+        if addr.is_ipv4() && v4_addrs.len() < 2 {
+            v4_addrs.push(addr);
+        } else if addr.is_ipv6() && v6_addrs.len() < 2 {
+            v6_addrs.push(addr);
+        }
+    }
+    v4_addrs.into_iter().chain(v6_addrs).collect()
+}
+
+/// Bounded-timeout DNS resolution with per-host single-flight coalescing, 64-entry TTL cache
+/// (`60s` positive / `10s` negative), and max `8` concurrent resolver threads.
+/// Late resolver answers still populate the cache instead of poisoning it on caller timeout.
+fn resolve_host_cached_bounded(host: &str, port: u16, self_port: u16) -> Vec<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return select_ordered_addrs(vec![SocketAddr::new(ip, port)], self_port);
+    }
+    let key = (host.to_ascii_lowercase(), port);
+    let cache = DNS_CACHE.get_or_init(|| Mutex::new(DnsCache::default()));
+    let now = Instant::now();
+    let (tx, rx) = mpsc::sync_channel::<Option<Vec<SocketAddr>>>(1);
+    let need_spawn = {
+        let Ok(mut g) = cache.lock() else {
+            return Vec::new();
+        };
+        if let Some(hit) = g.get(&key, now) {
+            return hit.map(|v| select_ordered_addrs(v, self_port)).unwrap_or_default();
+        }
+        if let Some(ws) = g.waiters.get_mut(&key) {
+            if ws.len() < 32 {
+                ws.push(tx);
+                false
+            } else {
+                return Vec::new();
+            }
+        } else {
+            let prev = DNS_INFLIGHT.fetch_add(1, Ordering::AcqRel);
+            if prev >= DNS_MAX_INFLIGHT {
+                DNS_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+                return Vec::new();
+            }
+            g.waiters.insert(key.clone(), vec![tx]);
+            true
+        }
+    };
+    if need_spawn {
+        let key_bg = key.clone();
+        let cache_bg = cache;
+        let spawned = thread::Builder::new()
+            .name("flock-dns".into())
+            .spawn(move || {
+                let _slot = DnsSlotGuard;
+                let resolved = (key_bg.0.as_str(), port)
+                    .to_socket_addrs()
+                    .ok()
+                    .map(|it| it.take(8).collect::<Vec<_>>())
+                    .filter(|v| !v.is_empty());
+                let waiters = if let Ok(mut g) = cache_bg.lock() {
+                    g.insert(key_bg.clone(), resolved.clone(), Instant::now());
+                    g.waiters.remove(&key_bg).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                for w in waiters {
+                    let _ = w.try_send(resolved.clone());
+                }
+            });
+        if spawned.is_err() {
+            DNS_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+            if let Ok(mut g) = cache.lock() {
+                g.waiters.remove(&key);
+            }
+            return Vec::new();
+        }
+    }
+    match rx.recv_timeout(DNS_RESOLVE_TIMEOUT) {
+        Ok(Some(v)) if !v.is_empty() => select_ordered_addrs(v, self_port),
+        _ => Vec::new(),
+    }
 }
 
 /// Multi-threaded loopback HTTP + HTTPS `CONNECT` sinkhole filter.
@@ -293,29 +466,17 @@ fn handle_proxy_client(
         return;
     }
 
-    let Ok(addrs_iter) = (&*host, port).to_socket_addrs() else {
+    // Prefer IPv4 before IPv6 with short connect timeouts + bounded TTL DNS cache so NAT VMs /
+    // dual-stack hosts where AAAA or DNS is blackholed do not stall browsing or leak threads.
+    // Also refuse connecting back into our own loopback proxy listener (anti-recursion DoS).
+    let ordered_addrs = resolve_host_cached_bounded(&host, port, self_port);
+    if ordered_addrs.is_empty() {
         let _ = client.shutdown(Shutdown::Both);
         return;
-    };
-    // Prefer IPv4 before IPv6 with short connect timeouts so NAT VMs / dual-stack hosts
-    // where AAAA is blackholed do not stall 21s+ per dead IPv6 address before reaching IPv4.
-    // Also refuse connecting back into our own loopback proxy listener (anti-recursion DoS).
-    let mut v4_addrs: Vec<SocketAddr> = Vec::with_capacity(2);
-    let mut v6_addrs: Vec<SocketAddr> = Vec::with_capacity(2);
-    for addr in addrs_iter {
-        if addr.port() == self_port && is_loopback_or_mapped(addr.ip()) {
-            let _ = client.shutdown(Shutdown::Both);
-            return;
-        }
-        if addr.is_ipv4() && v4_addrs.len() < 2 {
-            v4_addrs.push(addr);
-        } else if addr.is_ipv6() && v6_addrs.len() < 2 {
-            v6_addrs.push(addr);
-        }
     }
     let connect_timeout = std::time::Duration::from_millis(1500);
     let mut upstream_opt = None;
-    for addr in v4_addrs.into_iter().chain(v6_addrs) {
+    for addr in ordered_addrs {
         if let Ok(stream) = TcpStream::connect_timeout(&addr, connect_timeout) {
             upstream_opt = Some(stream);
             break;
@@ -428,166 +589,216 @@ fn handle_proxy_client(
         }
     }
 
-    if let (Ok(mut c_read), Ok(mut u_read)) = (client.try_clone(), upstream.try_clone()) {
-        let poll_timeout = Some(Duration::from_millis(250));
-        let _ = c_read.set_read_timeout(poll_timeout);
-        let _ = u_read.set_read_timeout(poll_timeout);
-        let c_shut = client.try_clone().ok();
-        let u_shut = upstream.try_clone().ok();
-        let r_chk = rules.clone();
-        let rg_chk = rules_gen.clone();
-        let te_bg = tunnel_epoch.clone();
-        let te_fg = tunnel_epoch;
-        let stop_chk = stop.clone();
-        let killed = Arc::new(AtomicBool::new(false));
-        let k_bg = killed.clone();
-        let host_bg = host.clone();
-        let hdr_bg = header_hosts.clone();
-        let sni_bg = matched_sni.clone();
-        let bc_bg = blocked_count.clone();
-        let check_revoked = move |cur_gen: &mut u64| -> bool {
-            let g_now = rg_chk.load(Ordering::Acquire);
-            if g_now != *cur_gen {
-                *cur_gen = g_now;
-                let now_blk = r_chk
-                    .read()
-                    .map(|g| {
-                        request_target_blocked(&g, &host_bg, &hdr_bg)
-                            || sni_bg.as_deref().is_some_and(|s| g.matches_host(s))
-                    })
-                    .unwrap_or(true);
-                if now_blk {
-                    bc_bg.fetch_add(1, Ordering::Relaxed);
-                    return true;
-                }
+    let mut seen_gen = start_gen;
+    let check_revoked = |cur_gen: &mut u64| -> bool {
+        let g_now = rules_gen.load(Ordering::Acquire);
+        if g_now != *cur_gen {
+            *cur_gen = g_now;
+            let now_blk = rules
+                .read()
+                .map(|g| {
+                    request_target_blocked(&g, &host, &header_hosts)
+                        || matched_sni.as_deref().is_some_and(|s| g.matches_host(s))
+                })
+                .unwrap_or(true);
+            if now_blk {
+                blocked_count.fetch_add(1, Ordering::Relaxed);
+                return true;
             }
-            false
+        }
+        false
+    };
+    let _ = relay_bidirectional_wsapoll(
+        &mut client,
+        &mut upstream,
+        &stop,
+        &tunnel_epoch,
+        start_epoch,
+        60_000,
+        || check_revoked(&mut seen_gen),
+    );
+}
+
+/// One-thread-per-tunnel non-blocking bidirectional TCP relay powered by Win32 `WSAPoll`.
+/// Halves OS thread count vs the old 2-thread relay (1 thread instead of 2), avoids the Windows
+/// `WSAPoll` zero-events `POLLHUP` busy-spin bug by only polling sockets with nonzero `events`,
+/// preserves half-close EOF delivery, checks idle expiry on every iteration, and kills tunnels
+/// within <=250 ms on `stop`, `tunnel_epoch` bump, or live rule revocation.
+fn relay_bidirectional_wsapoll<F>(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    stop: &AtomicBool,
+    tunnel_epoch: &AtomicU64,
+    start_epoch: u64,
+    idle_limit_ms: u64,
+    mut check_revoked: F,
+) -> usize
+where
+    F: FnMut() -> bool,
+{
+    const MAX_BUF: usize = 16_384;
+    let _ = client.set_nonblocking(true);
+    let _ = upstream.set_nonblocking(true);
+
+    let c_fd = client.as_raw_socket() as usize;
+    let u_fd = upstream.as_raw_socket() as usize;
+    let mut c_to_u: Vec<u8> = Vec::with_capacity(4096);
+    let mut u_to_c: Vec<u8> = Vec::with_capacity(4096);
+    let mut c_eof = false;
+    let mut u_eof = false;
+    let mut c_shut_wr = false;
+    let mut u_shut_wr = false;
+    let mut tmp = [0u8; 8192];
+    let tunnel_start = Instant::now();
+    let last_io_ms = AtomicU64::new(0);
+    let mut iters = 0usize;
+
+    let touch = || {
+        last_io_ms.store(tunnel_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    };
+
+    while !stop.load(Ordering::Relaxed)
+        && tunnel_epoch.load(Ordering::Acquire) == start_epoch
+        && !(c_eof && c_to_u.is_empty() && u_eof && u_to_c.is_empty())
+    {
+        iters += 1;
+        if check_revoked() || is_idle_expired(tunnel_start, &last_io_ms, idle_limit_ms) {
+            break;
+        }
+        let mut c_ev = 0i16;
+        if !c_eof && c_to_u.len() < MAX_BUF {
+            c_ev |= POLL_RDNORM;
+        }
+        if !u_to_c.is_empty() {
+            c_ev |= POLL_WRNORM;
+        }
+        let mut u_ev = 0i16;
+        if !u_eof && u_to_c.len() < MAX_BUF {
+            u_ev |= POLL_RDNORM;
+        }
+        if !c_to_u.is_empty() {
+            u_ev |= POLL_WRNORM;
+        }
+        // Only register sockets with nonzero `events`; passing events==0 causes Windows WSAPoll
+        // to return POLLHUP immediately in a 100% CPU busy-spin after peer FIN.
+        let mut fds = [
+            WsaPollFd { fd: 0, events: 0, revents: 0 },
+            WsaPollFd { fd: 0, events: 0, revents: 0 },
+        ];
+        let mut n_fds = 0usize;
+        let idx_c = if c_ev != 0 {
+            let i = n_fds;
+            fds[i] = WsaPollFd { fd: c_fd, events: c_ev, revents: 0 };
+            n_fds += 1;
+            Some(i)
+        } else {
+            None
         };
-        let tunnel_start = Instant::now();
-        let last_io_ms = Arc::new(AtomicU64::new(0));
-        let last_io_bg = last_io_ms.clone();
-        let relay_half = move |reader: &mut TcpStream,
-                               writer: &mut TcpStream,
-                          stop_f: &AtomicBool,
-                          kill_f: &AtomicBool,
-                          te_f: &AtomicU64,
-                          mut seen_gen: u64,
-                          chk: &dyn Fn(&mut u64) -> bool| {
-            let mut tmp = [0u8; 8192];
-            while !stop_f.load(Ordering::Relaxed)
-                && !kill_f.load(Ordering::Relaxed)
-                && te_f.load(Ordering::Acquire) == start_epoch
-            {
-                if chk(&mut seen_gen) {
-                    kill_f.store(true, Ordering::Release);
-                    let _ = reader.shutdown(Shutdown::Both);
-                    let _ = writer.shutdown(Shutdown::Both);
-                    break;
-                }
-                match reader.read(&mut tmp) {
-                    Ok(0) => {
-                        let _ = writer.shutdown(Shutdown::Write);
-                        break;
-                    }
-                    Ok(n) => {
-                        last_io_bg.store(tunnel_start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        if writer.write_all(&tmp[..n]).is_err() {
-                            let _ = reader.shutdown(Shutdown::Both);
-                            let _ = writer.shutdown(Shutdown::Both);
-                            break;
-                        }
-                    }
-                    Err(ref e)
-                        if e.kind() == std::io::ErrorKind::TimedOut
-                            || e.kind() == std::io::ErrorKind::WouldBlock =>
-                    {
-                        if is_idle_expired(tunnel_start, &last_io_bg, 60_000) {
-                            let _ = reader.shutdown(Shutdown::Both);
-                            let _ = writer.shutdown(Shutdown::Both);
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = reader.shutdown(Shutdown::Both);
-                        let _ = writer.shutdown(Shutdown::Both);
-                        break;
-                    }
-                }
-            }
+        let idx_u = if u_ev != 0 {
+            let i = n_fds;
+            fds[i] = WsaPollFd { fd: u_fd, events: u_ev, revents: 0 };
+            n_fds += 1;
+            Some(i)
+        } else {
+            None
         };
-        let check_fg = {
-            let r_chk = rules.clone();
-            let rg_chk = rules_gen.clone();
-            let host_fg = host;
-            let hdr_fg = header_hosts;
-            let sni_fg = matched_sni;
-            let bc_fg = blocked_count;
-            move |cur_gen: &mut u64| -> bool {
-                let g_now = rg_chk.load(Ordering::Acquire);
-                if g_now != *cur_gen {
-                    *cur_gen = g_now;
-                    let now_blk = r_chk
-                        .read()
-                        .map(|g| {
-                            request_target_blocked(&g, &host_fg, &hdr_fg)
-                                || sni_fg.as_deref().is_some_and(|s| g.matches_host(s))
-                        })
-                        .unwrap_or(true);
-                    if now_blk {
-                        bc_fg.fetch_add(1, Ordering::Relaxed);
-                        return true;
-                    }
-                }
-                false
-            }
+        if n_fds == 0 {
+            break;
+        }
+        let poll_ms = {
+            let elapsed_idle = (tunnel_start.elapsed().as_millis() as u64)
+                .saturating_sub(last_io_ms.load(Ordering::Relaxed));
+            let rem = idle_limit_ms.saturating_sub(elapsed_idle).clamp(1, 250);
+            rem as i32
         };
-        let t1 = thread::spawn(move || {
-            relay_half(&mut c_read, &mut upstream, &stop_chk, &k_bg, &te_bg, start_gen, &check_revoked);
-        });
-        let mut tmp_fg = [0u8; 8192];
-        let mut gen_fg = start_gen;
-        let check_fg_ref = check_fg;
-        while !stop.load(Ordering::Relaxed)
-            && !killed.load(Ordering::Relaxed)
-            && te_fg.load(Ordering::Acquire) == start_epoch
+        let rc = unsafe { WSAPoll(fds.as_mut_ptr(), n_fds as u32, poll_ms) };
+        if rc < 0 {
+            break;
+        }
+        if stop.load(Ordering::Relaxed)
+            || tunnel_epoch.load(Ordering::Acquire) != start_epoch
+            || check_revoked()
         {
-            if check_fg_ref(&mut gen_fg) {
-                killed.store(true, Ordering::Release);
-                break;
-            }
-            match u_read.read(&mut tmp_fg) {
-                Ok(0) => {
-                    let _ = client.shutdown(Shutdown::Write);
-                    break;
-                }
+            break;
+        }
+        if rc == 0 {
+            continue;
+        }
+        let c_rev = idx_c.map(|i| fds[i].revents).unwrap_or(0);
+        let u_rev = idx_u.map(|i| fds[i].revents).unwrap_or(0);
+        if (c_rev & POLL_NVAL) != 0 || (u_rev & POLL_NVAL) != 0 {
+            break;
+        }
+
+        // Read client -> c_to_u (drain even on POLLHUP/POLLERR so final bytes are never lost).
+        if !c_eof
+            && c_to_u.len() < MAX_BUF
+            && (c_rev & (POLL_RDNORM | POLL_HUP | POLL_ERR)) != 0
+        {
+            let want = (MAX_BUF - c_to_u.len()).min(tmp.len());
+            match client.read(&mut tmp[..want]) {
+                Ok(0) => c_eof = true,
                 Ok(n) => {
-                    last_io_ms.store(tunnel_start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    if client.write_all(&tmp_fg[..n]).is_err() {
-                        break;
-                    }
+                    c_to_u.extend_from_slice(&tmp[..n]);
+                    touch();
                 }
-                Err(ref e)
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    if is_idle_expired(tunnel_start, &last_io_ms, 60_000) {
-                        break;
-                    }
-                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(_) => break,
             }
         }
-        killed.store(true, Ordering::Release);
-        let _ = client.shutdown(Shutdown::Both);
-        let _ = u_read.shutdown(Shutdown::Both);
-        if let Some(cs) = c_shut {
-            let _ = cs.shutdown(Shutdown::Both);
+        // Read upstream -> u_to_c.
+        if !u_eof
+            && u_to_c.len() < MAX_BUF
+            && (u_rev & (POLL_RDNORM | POLL_HUP | POLL_ERR)) != 0
+        {
+            let want = (MAX_BUF - u_to_c.len()).min(tmp.len());
+            match upstream.read(&mut tmp[..want]) {
+                Ok(0) => u_eof = true,
+                Ok(n) => {
+                    u_to_c.extend_from_slice(&tmp[..n]);
+                    touch();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
         }
-        if let Some(us) = u_shut {
-            let _ = us.shutdown(Shutdown::Both);
+        // Write c_to_u -> upstream (attempt immediately after reading for lowest latency).
+        if !c_to_u.is_empty() {
+            match upstream.write(&c_to_u) {
+                Ok(0) => break,
+                Ok(n) => {
+                    c_to_u.drain(..n);
+                    touch();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
         }
-        let _ = t1.join();
+        // Write u_to_c -> client.
+        if !u_to_c.is_empty() {
+            match client.write(&u_to_c) {
+                Ok(0) => break,
+                Ok(n) => {
+                    u_to_c.drain(..n);
+                    touch();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+        // Propagate half-close cleanly once buffered bytes drain.
+        if c_eof && c_to_u.is_empty() && !u_shut_wr {
+            let _ = upstream.shutdown(Shutdown::Write);
+            u_shut_wr = true;
+        }
+        if u_eof && u_to_c.is_empty() && !c_shut_wr {
+            let _ = client.shutdown(Shutdown::Write);
+            c_shut_wr = true;
+        }
     }
+    let _ = client.shutdown(Shutdown::Both);
+    let _ = upstream.shutdown(Shutdown::Both);
+    iters
 }
 
 fn is_idle_expired(start: Instant, last_io_ms: &AtomicU64, limit_ms: u64) -> bool {
@@ -2334,20 +2545,16 @@ pub fn remove_hosts_sinkhole_from_path(hosts_p: &Path) -> Result<(), String> {
 pub fn flush_dns_cache() {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     type DnsFlushFn = unsafe extern "system" fn() -> i32;
-    let ok = unsafe {
-        let h = LoadLibraryW(wide("dnsapi.dll").as_ptr());
+    static DNS_FLUSH_FN: OnceLock<Option<DnsFlushFn>> = OnceLock::new();
+    let f_opt = *DNS_FLUSH_FN.get_or_init(|| unsafe {
+        let dnsapi = system_exe_path("dnsapi.dll");
+        let h = LoadLibraryW(wide(&dnsapi.to_string_lossy()).as_ptr());
         if h.is_null() {
-            false
-        } else {
-            match GetProcAddress(h, b"DnsFlushResolverCache\0".as_ptr()) {
-                Some(p) => {
-                    let f: DnsFlushFn = std::mem::transmute(p);
-                    f() != 0
-                }
-                None => false,
-            }
+            return None;
         }
-    };
+        GetProcAddress(h, b"DnsFlushResolverCache\0".as_ptr()).map(|p| std::mem::transmute(p))
+    });
+    let ok = f_opt.map(|f| unsafe { f() != 0 }).unwrap_or(false);
     if !ok {
         let mut cmd = Command::new(system_exe_path("ipconfig.exe"));
         cmd.creation_flags(CREATE_NO_WINDOW).arg("/flushdns");
@@ -2669,5 +2876,120 @@ mod tests {
         last.store(60_000, Ordering::Relaxed);
         assert!(!is_idle_expired(t0, &last, 60_000));
         assert!(is_idle_expired(t0 - Duration::from_millis(61_000), &AtomicU64::new(0), 60_000));
+    }
+
+    #[test]
+    fn dns_cache_hits_expires_and_caps_entries() {
+        let mut cache = DnsCache::default();
+        let t0 = Instant::now();
+        let addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        cache.insert(("example.com".into(), 443), Some(vec![addr]), t0);
+        assert_eq!(cache.get(&("example.com".into(), 443), t0 + Duration::from_secs(30)), Some(Some(vec![addr])));
+        assert_eq!(cache.get(&("example.com".into(), 443), t0 + Duration::from_secs(61)), None);
+
+        cache.insert(("bad.invalid".into(), 443), None, t0);
+        assert_eq!(cache.get(&("bad.invalid".into(), 443), t0 + Duration::from_secs(5)), Some(None));
+        assert_eq!(cache.get(&("bad.invalid".into(), 443), t0 + Duration::from_secs(11)), None);
+
+        for i in 0..80u32 {
+            cache.insert((format!("h{i}.example"), 443), Some(vec![addr]), t0 + Duration::from_millis(i as u64));
+        }
+        assert!(cache.map.len() <= DNS_CACHE_MAX);
+        // Self-loopback anti-recursion filter works.
+        let loop_addr: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        assert!(select_ordered_addrs(vec![loop_addr], 54321).is_empty());
+        assert_eq!(select_ordered_addrs(vec![loop_addr], 54322), vec![loop_addr]);
+    }
+
+    #[test]
+    fn wsapoll_single_thread_relay_half_close_and_epoch_kill() {
+        // 1. Half-close echo: client sends payload + Shutdown::Write, server reads to EOF and replies.
+        let srv_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_addr = srv_l.local_addr().unwrap();
+        let srv_t = thread::spawn(move || {
+            let (mut s, _) = srv_l.accept().unwrap();
+            let mut body = Vec::new();
+            s.read_to_end(&mut body).unwrap();
+            s.write_all(b"ECHO:").unwrap();
+            s.write_all(&body).unwrap();
+            let _ = s.shutdown(Shutdown::Write);
+        });
+        let px_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let px_addr = px_l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let stop_r = stop.clone();
+        let ep_r = epoch.clone();
+        let relay_t = thread::spawn(move || {
+            let (mut c, _) = px_l.accept().unwrap();
+            let mut u = TcpStream::connect(srv_addr).unwrap();
+            relay_bidirectional_wsapoll(&mut c, &mut u, &stop_r, &ep_r, 0, 5000, || false);
+        });
+        let mut cli = TcpStream::connect(px_addr).unwrap();
+        cli.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        cli.write_all(b"hello-wsapoll").unwrap();
+        cli.shutdown(Shutdown::Write).unwrap();
+        let mut resp = Vec::new();
+        cli.read_to_end(&mut resp).unwrap();
+        assert_eq!(resp, b"ECHO:hello-wsapoll");
+        srv_t.join().unwrap();
+        relay_t.join().unwrap();
+
+        // 2. Epoch bump kills idle relay promptly (<= 600 ms).
+        let srv_l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_addr2 = srv_l2.local_addr().unwrap();
+        let px_l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let px_addr2 = px_l2.local_addr().unwrap();
+        let ep2 = Arc::new(AtomicU64::new(1));
+        let ep2_r = ep2.clone();
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let stop2_r = stop2.clone();
+        let t0 = Instant::now();
+        let srv_hold = thread::spawn(move || {
+            let (_s, _) = srv_l2.accept().unwrap();
+            thread::sleep(Duration::from_millis(800));
+        });
+        let relay2 = thread::spawn(move || {
+            let (mut c, _) = px_l2.accept().unwrap();
+            let mut u = TcpStream::connect(srv_addr2).unwrap();
+            relay_bidirectional_wsapoll(&mut c, &mut u, &stop2_r, &ep2_r, 1, 60_000, || false);
+        });
+        let _cli2 = TcpStream::connect(px_addr2).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        ep2.fetch_add(1, Ordering::Release);
+        relay2.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(750), "epoch kill too slow: {:?}", t0.elapsed());
+        let _ = srv_hold.join();
+
+        // 3. Half-close with silent peer must NOT busy-spin on Windows WSAPoll POLLHUP,
+        //    and must cleanly expire on idle_limit_ms.
+        let srv_l3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_addr3 = srv_l3.local_addr().unwrap();
+        let srv_silent = thread::spawn(move || {
+            let (mut s, _) = srv_l3.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let _ = s.read(&mut buf);
+            thread::sleep(Duration::from_millis(450));
+        });
+        let px_l3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let px_addr3 = px_l3.local_addr().unwrap();
+        let stop3 = Arc::new(AtomicBool::new(false));
+        let ep3 = Arc::new(AtomicU64::new(0));
+        let stop3_r = stop3.clone();
+        let ep3_r = ep3.clone();
+        let t_idle = Instant::now();
+        let relay3 = thread::spawn(move || {
+            let (mut c, _) = px_l3.accept().unwrap();
+            let mut u = TcpStream::connect(srv_addr3).unwrap();
+            relay_bidirectional_wsapoll(&mut c, &mut u, &stop3_r, &ep3_r, 0, 220, || false)
+        });
+        let mut cli3 = TcpStream::connect(px_addr3).unwrap();
+        cli3.write_all(b"half").unwrap();
+        cli3.shutdown(Shutdown::Write).unwrap();
+        let iters = relay3.join().unwrap();
+        let elapsed = t_idle.elapsed();
+        assert!(elapsed >= Duration::from_millis(180) && elapsed < Duration::from_millis(800), "idle timeout off: {:?}", elapsed);
+        assert!(iters < 20, "WSAPoll busy-spun after client FIN: iters={iters}");
+        let _ = srv_silent.join();
     }
 }
