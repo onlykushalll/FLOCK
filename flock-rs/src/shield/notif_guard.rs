@@ -853,6 +853,164 @@ pub fn is_safe_aumid(aumid: &str) -> bool {
         && !t.chars().any(|c| c.is_control())
 }
 
+const FLOCK_MUTED_VAL: &str = "FlockMuted";
+const FLOCK_PRIOR_VAL: &str = "FlockPrior";
+
+fn encode_notif_prior(snap: &NotifSettingSnapshot) -> String {
+    let opt = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_else(|| "NONE".into());
+    format!(
+        "{}|{}|{}|{}",
+        if snap.key_existed { 1 } else { 0 },
+        opt(snap.orig_enabled),
+        opt(snap.orig_banner),
+        opt(snap.orig_action_center),
+    )
+}
+
+fn decode_notif_prior(aumid: &str, raw: &str) -> Option<NotifSettingSnapshot> {
+    let parts: Vec<&str> = raw.split('|').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let parse_opt = |s: &str| {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("NONE") || t.is_empty() {
+            Some(None)
+        } else {
+            t.parse::<u32>().ok().map(Some)
+        }
+    };
+    Some(NotifSettingSnapshot {
+        aumid: aumid.to_string(),
+        key_existed: parts[0].trim() == "1",
+        orig_enabled: parse_opt(parts[1])?,
+        orig_banner: parse_opt(parts[2])?,
+        orig_action_center: parse_opt(parts[3])?,
+    })
+}
+
+/// Returns `true` when a key carries FLOCK's exact triple-zero mute values
+/// (`Enabled=0 && ShowBanner=0 && ShowInActionCenter=0`).
+pub fn is_triple_zero_notif_state(
+    enabled: Option<u32>,
+    banner: Option<u32>,
+    action_center: Option<u32>,
+) -> bool {
+    enabled == Some(0) && banner == Some(0) && action_center == Some(0)
+}
+
+/// Checks whether a key currently has FLOCK's ownership marker (`FlockMuted==1`).
+pub fn is_notif_key_flock_marked(base_subkey: &str, aumid: &str) -> bool {
+    if !is_safe_aumid(aumid) {
+        return false;
+    }
+    let full = format!(r"{base_subkey}\{aumid}");
+    let full_w = wide(&full);
+    unsafe {
+        let mut hk: HKEY = ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, full_w.as_ptr(), 0, KEY_READ, &mut hk) != 0 {
+            return false;
+        }
+        let fm = query_reg_dword(hk, FLOCK_MUTED_VAL);
+        RegCloseKey(hk);
+        fm == Some(1)
+    }
+}
+
+/// Checks live registry ownership and active mute state for `NotifSettingResource::observe()`.
+pub fn is_notif_key_flock_muted(base_subkey: &str, aumid: &str) -> bool {
+    if !is_safe_aumid(aumid) {
+        return false;
+    }
+    let full = format!(r"{base_subkey}\{aumid}");
+    let full_w = wide(&full);
+    unsafe {
+        let mut hk: HKEY = ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, full_w.as_ptr(), 0, KEY_READ, &mut hk) != 0 {
+            return false;
+        }
+        let en = query_reg_dword(hk, "Enabled");
+        let sb = query_reg_dword(hk, "ShowBanner");
+        let ac = query_reg_dword(hk, "ShowInActionCenter");
+        let fm = query_reg_dword(hk, FLOCK_MUTED_VAL);
+        RegCloseKey(hk);
+        fm == Some(1) && is_triple_zero_notif_state(en, sb, ac)
+    }
+}
+
+/// Lists AUMIDs under `base_subkey` that carry FLOCK's explicit `FlockMuted==1` marker.
+/// Never flags or modifies arbitrary user-configured `0/0/0` keys.
+pub fn find_stuck_flock_notif_mutes(base_subkey: &str) -> Vec<String> {
+    let mut stuck = Vec::new();
+    for aumid in enumerate_hkcu_subkeys(base_subkey) {
+        if is_notif_key_flock_marked(base_subkey, &aumid) {
+            stuck.push(aumid);
+        }
+    }
+    stuck
+}
+
+/// Read-only diagnostic: lists legacy unmarked `0/0/0` keys ONLY among AUMIDs matching FLOCK's
+/// current app/site rules (for `--doctor` reporting without mutating unrelated user apps).
+pub fn find_legacy_unmarked_triple_zero_matched(
+    base_subkey: &str,
+    apps: &[AppRuleDisplay],
+    sites: &[SiteRuleDisplay],
+) -> Vec<String> {
+    let (_, matched) = discover_matching_aumids_cached(apps, sites);
+    let mut hits = Vec::new();
+    for aumid in matched {
+        if !is_safe_aumid(&aumid) {
+            continue;
+        }
+        let full = format!(r"{base_subkey}\{aumid}");
+        let full_w = wide(&full);
+        unsafe {
+            let mut hk: HKEY = ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, full_w.as_ptr(), 0, KEY_READ, &mut hk) != 0 {
+                continue;
+            }
+            let en = query_reg_dword(hk, "Enabled");
+            let sb = query_reg_dword(hk, "ShowBanner");
+            let ac = query_reg_dword(hk, "ShowInActionCenter");
+            let fm = query_reg_dword(hk, FLOCK_MUTED_VAL);
+            RegCloseKey(hk);
+            if fm != Some(1) && is_triple_zero_notif_state(en, sb, ac) {
+                hits.push(aumid);
+            }
+        }
+    }
+    hits
+}
+
+/// Heals keys explicitly owned by FLOCK (`FlockMuted==1`) by restoring their exact stored
+/// `FlockPrior` snapshot (preserving any pre-lock user `Enabled=0`). Never guesses or touches
+/// unmarked keys or keys missing `FlockPrior`.
+pub fn heal_stuck_flock_notif_mutes(base_subkey: &str) -> usize {
+    let stuck = find_stuck_flock_notif_mutes(base_subkey);
+    let mut healed = 0usize;
+    for aumid in stuck {
+        let full = format!(r"{base_subkey}\{aumid}");
+        let full_w = wide(&full);
+        let prior_opt = unsafe {
+            let mut hk: HKEY = ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, full_w.as_ptr(), 0, KEY_READ, &mut hk) != 0 {
+                continue;
+            }
+            let p = query_reg_sz(hk, FLOCK_PRIOR_VAL).and_then(|raw| decode_notif_prior(&aumid, &raw));
+            RegCloseKey(hk);
+            p
+        };
+        let Some(prior) = prior_opt else {
+            continue;
+        };
+        if restore_notif_setting(base_subkey, &prior).is_ok() {
+            healed += 1;
+        }
+    }
+    healed
+}
+
 pub fn read_notif_setting_snapshot(base_subkey: &str, aumid: &str) -> NotifSettingSnapshot {
     if !is_safe_aumid(aumid) {
         return NotifSettingSnapshot {
@@ -876,10 +1034,19 @@ pub fn read_notif_setting_snapshot(base_subkey: &str, aumid: &str) -> NotifSetti
                 orig_action_center: None,
             };
         }
+        let flock_muted = query_reg_dword(hk, FLOCK_MUTED_VAL) == Some(1);
+        let flock_prior = query_reg_sz(hk, FLOCK_PRIOR_VAL).and_then(|r| decode_notif_prior(aumid, &r));
         let orig_enabled = query_reg_dword(hk, "Enabled");
         let orig_banner = query_reg_dword(hk, "ShowBanner");
         let orig_action_center = query_reg_dword(hk, "ShowInActionCenter");
         RegCloseKey(hk);
+        // First writer wins: if FLOCK already marked this key, return the exact saved FlockPrior
+        // rather than re-snapshotting FLOCK's own 0/0/0 mute (preserves user's pre-lock Enabled=0).
+        if flock_muted {
+            if let Some(p) = flock_prior {
+                return p;
+            }
+        }
         NotifSettingSnapshot {
             aumid: aumid.to_string(),
             key_existed: true,
@@ -894,6 +1061,14 @@ pub fn apply_notif_mute(base_subkey: &str, aumid: &str) -> Result<(), String> {
     if !is_safe_aumid(aumid) {
         return Err("Rejected unsafe AUMID key name".into());
     }
+    // Capture prior BEFORE creating/mutating the key; if FlockMuted==1 is already present,
+    // keep the existing FlockPrior intact (first writer wins across crashes & relocks).
+    let already_marked = is_notif_key_flock_marked(base_subkey, aumid);
+    let prior = if already_marked {
+        None
+    } else {
+        Some(read_notif_setting_snapshot(base_subkey, aumid))
+    };
     let full = format!(r"{base_subkey}\{aumid}");
     let full_w = wide(&full);
     unsafe {
@@ -904,7 +1079,7 @@ pub fn apply_notif_mute(base_subkey: &str, aumid: &str) -> Result<(), String> {
             0,
             ptr::null(),
             0,
-            KEY_WRITE,
+            KEY_READ | KEY_WRITE,
             ptr::null(),
             &mut hk,
             ptr::null_mut(),
@@ -912,11 +1087,21 @@ pub fn apply_notif_mute(base_subkey: &str, aumid: &str) -> Result<(), String> {
         if rc != 0 {
             return Err(format!("open notif key {aumid} err {rc}"));
         }
+        if let Some(ref p) = prior {
+            if query_reg_sz(hk, FLOCK_PRIOR_VAL).is_none() {
+                let encoded = encode_notif_prior(p);
+                if let Err(e) = set_reg_sz(hk, FLOCK_PRIOR_VAL, &encoded) {
+                    RegCloseKey(hk);
+                    return Err(format!("save FlockPrior {aumid} err {e}"));
+                }
+            }
+        }
+        let r0 = set_reg_dword(hk, FLOCK_MUTED_VAL, 1);
         let r1 = set_reg_dword(hk, "Enabled", 0);
         let r2 = set_reg_dword(hk, "ShowBanner", 0);
         let r3 = set_reg_dword(hk, "ShowInActionCenter", 0);
         RegCloseKey(hk);
-        if let Err(e) = r1.and(r2).and(r3) {
+        if let Err(e) = r0.and(r1).and(r2).and(r3) {
             return Err(format!("mute notif {aumid} err {e}"));
         }
     }
@@ -930,12 +1115,31 @@ pub fn restore_notif_setting(base_subkey: &str, snap: &NotifSettingSnapshot) -> 
     let full = format!(r"{base_subkey}\{}", snap.aumid);
     let full_w = wide(&full);
     unsafe {
-        if !snap.key_existed {
+        // Prefer exact in-key FlockPrior whenever present (immune to stale/lost recovery files).
+        let effective = {
+            let mut hk_r: HKEY = ptr::null_mut();
+            let p = if RegOpenKeyExW(HKEY_CURRENT_USER, full_w.as_ptr(), 0, KEY_READ, &mut hk_r) == 0 {
+                let fm = query_reg_dword(hk_r, FLOCK_MUTED_VAL) == Some(1);
+                let fp = if fm {
+                    query_reg_sz(hk_r, FLOCK_PRIOR_VAL)
+                        .and_then(|raw| decode_notif_prior(&snap.aumid, &raw))
+                } else {
+                    None
+                };
+                RegCloseKey(hk_r);
+                fp
+            } else {
+                None
+            };
+            p.unwrap_or_else(|| snap.clone())
+        };
+
+        if !effective.key_existed {
             let rc = RegDeleteKeyW(HKEY_CURRENT_USER, full_w.as_ptr());
             if rc == 0 || rc == 2 {
                 return Ok(());
             }
-            return Err(format!("delete notif key {} err {rc}", snap.aumid));
+            return Err(format!("delete notif key {} err {rc}", effective.aumid));
         }
         let mut hk: HKEY = ptr::null_mut();
         let rc = RegOpenKeyExW(HKEY_CURRENT_USER, full_w.as_ptr(), 0, KEY_WRITE, &mut hk);
@@ -943,24 +1147,44 @@ pub fn restore_notif_setting(base_subkey: &str, snap: &NotifSettingSnapshot) -> 
             return Ok(());
         }
         if rc != 0 {
-            return Err(format!("reopen notif key {} err {rc}", snap.aumid));
+            return Err(format!("reopen notif key {} err {rc}", effective.aumid));
         }
+        let mut errs = Vec::new();
         for (name, orig) in [
-            ("Enabled", snap.orig_enabled),
-            ("ShowBanner", snap.orig_banner),
-            ("ShowInActionCenter", snap.orig_action_center),
+            ("Enabled", effective.orig_enabled),
+            ("ShowBanner", effective.orig_banner),
+            ("ShowInActionCenter", effective.orig_action_center),
         ] {
             match orig {
                 Some(v) => {
-                    let _ = set_reg_dword(hk, name, v);
+                    if let Err(e) = set_reg_dword(hk, name, v) {
+                        errs.push(format!("set {name} err {e}"));
+                    }
                 }
                 None => {
                     let nw = wide(name);
-                    let _ = RegDeleteValueW(hk, nw.as_ptr());
+                    let drc = RegDeleteValueW(hk, nw.as_ptr());
+                    if drc != 0 && drc != 2 {
+                        errs.push(format!("del {name} err {drc}"));
+                    }
+                }
+            }
+        }
+        // Only clear ownership markers AFTER every value restore succeeded so a partial failure
+        // leaves FlockMuted + FlockPrior intact for retry.
+        if errs.is_empty() {
+            for marker in [FLOCK_MUTED_VAL, FLOCK_PRIOR_VAL] {
+                let mw = wide(marker);
+                let drc = RegDeleteValueW(hk, mw.as_ptr());
+                if drc != 0 && drc != 2 {
+                    errs.push(format!("del {marker} err {drc}"));
                 }
             }
         }
         RegCloseKey(hk);
+        if !errs.is_empty() {
+            return Err(format!("restore notif {}: {}", effective.aumid, errs.join(", ")));
+        }
     }
     Ok(())
 }
@@ -1044,6 +1268,109 @@ pub fn build_chromium_url_blocklist_patterns(sites: &[SiteRuleDisplay]) -> Vec<S
         }
     }
     out
+}
+
+/// Strips exact FLOCK-generated URL/notification policy patterns from a fresh snapshot so a
+/// leftover key from an interrupted lock can never be re-saved as the user's "original" policy
+/// and restored forever while unlocked. Unrelated enterprise entries stay intact.
+pub fn strip_flock_patterns_from_snapshot(
+    mut snap: NotifPolicySnapshot,
+    flock_patterns: &[String],
+) -> NotifPolicySnapshot {
+    if !snap.key_existed || flock_patterns.is_empty() {
+        return snap;
+    }
+    snap.prior_values.retain(|(_, val)| {
+        !flock_patterns.iter().any(|p| p.eq_ignore_ascii_case(val))
+    });
+    if snap.prior_values.is_empty() {
+        snap.key_existed = false;
+    }
+    snap
+}
+
+/// Removes ONLY exact FLOCK-generated patterns from `leaf` across allowlisted Chromium roots,
+/// deleting the subkey only when empty (safe for partial-crash recovery without wiping corp rules).
+pub fn remove_flock_patterns_from_chromium_leaf(
+    leaf: &str,
+    flock_patterns: &[String],
+) -> Result<(), String> {
+    if flock_patterns.is_empty() {
+        return Ok(());
+    }
+    let mut errs = Vec::new();
+    for root in CHROMIUM_POLICY_SUBKEYS {
+        let sub = format!(r"{root}\{leaf}");
+        if !is_allowed_notif_policy_subkey(&sub) {
+            continue;
+        }
+        let sub_w = wide(&sub);
+        unsafe {
+            let mut hk: HKEY = ptr::null_mut();
+            let rc = RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                sub_w.as_ptr(),
+                0,
+                KEY_READ | KEY_WRITE,
+                &mut hk,
+            );
+            if rc == 2 {
+                continue;
+            }
+            if rc != 0 {
+                errs.push(format!("open {sub} err {rc}"));
+                continue;
+            }
+            let mut to_delete = Vec::new();
+            let mut remaining = 0usize;
+            let mut idx = 0u32;
+            let mut nbuf = vec![0u16; 256];
+            loop {
+                let mut nlen = nbuf.len() as u32;
+                let er = RegEnumValueW(
+                    hk,
+                    idx,
+                    nbuf.as_mut_ptr(),
+                    &mut nlen,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                if er == ERROR_NO_MORE_ITEMS || er != 0 {
+                    break;
+                }
+                let name = String::from_utf16_lossy(&nbuf[..nlen as usize]);
+                let is_flock = query_reg_sz(hk, &name)
+                    .is_some_and(|v| flock_patterns.iter().any(|p| p.eq_ignore_ascii_case(&v)));
+                if is_flock {
+                    to_delete.push(name);
+                } else {
+                    remaining += 1;
+                }
+                idx += 1;
+            }
+            for name in to_delete {
+                let nw = wide(&name);
+                let drc = RegDeleteValueW(hk, nw.as_ptr());
+                if drc != 0 && drc != 2 {
+                    errs.push(format!("delete {sub}\\{name} err {drc}"));
+                }
+            }
+            RegCloseKey(hk);
+            if remaining == 0 {
+                let drc = RegDeleteKeyW(HKEY_LOCAL_MACHINE, sub_w.as_ptr());
+                if drc != 0 && drc != 2 {
+                    errs.push(format!("delete {sub} err {drc}"));
+                }
+            }
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join(" | "))
+    }
 }
 
 /// Snapshots any pre-existing `NotificationsBlockedForUrls` or `URLBlocklist` subkey under a
@@ -1844,19 +2171,22 @@ mod tests {
         assert_eq!(snap_existing.orig_action_center, Some(1));
         assert!(!snap_fresh.key_existed);
 
-        // Apply mutes
+        // Apply mutes (FlockMuted=1 + FlockPrior saves exact original state before mutating)
         apply_notif_mute(&base, existing_id).unwrap();
         apply_notif_mute(&base, fresh_id).unwrap();
+        assert!(is_notif_key_flock_muted(&base, existing_id));
+        assert!(is_notif_key_flock_muted(&base, fresh_id));
         let muted_existing = read_notif_setting_snapshot(&base, existing_id);
         let muted_fresh = read_notif_setting_snapshot(&base, fresh_id);
-        assert_eq!(muted_existing.orig_enabled, Some(0));
-        assert_eq!(muted_existing.orig_banner, Some(0));
-        assert_eq!(muted_existing.orig_action_center, Some(0));
-        assert!(muted_fresh.key_existed && muted_fresh.orig_enabled == Some(0));
+        assert_eq!(muted_existing.orig_enabled, Some(1), "FlockPrior must preserve pre-lock Enabled=1");
+        assert_eq!(muted_existing.orig_banner, None);
+        assert_eq!(muted_existing.orig_action_center, Some(1));
+        assert!(!muted_fresh.key_existed, "FlockPrior must record fresh key as absent");
 
         // Restore cleanly
         restore_notif_setting(&base, &snap_existing).unwrap();
         restore_notif_setting(&base, &snap_fresh).unwrap();
+        assert!(!is_notif_key_flock_muted(&base, existing_id));
         let rest_existing = read_notif_setting_snapshot(&base, existing_id);
         let rest_fresh = read_notif_setting_snapshot(&base, fresh_id);
         assert!(rest_existing.key_existed);
@@ -1868,6 +2198,77 @@ mod tests {
         // Cleanup throwaway test root
         unsafe {
             let _ = RegDeleteKeyW(HKEY_CURRENT_USER, wide(&existing_full).as_ptr());
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, wide(&base).as_ptr());
+        }
+    }
+
+    #[test]
+    fn enabled_zero_user_app_lock_crash_relock_unlock_stays_muted() {
+        let base = format!(r"Software\FLOCK_FlockPriorTest_{}", std::process::id());
+        let user_zero_id = "UserMutedApp!Zero";
+        let user_triple_id = "UserTripleZero!Exact";
+        let full_z = format!(r"{base}\{user_zero_id}");
+        let full_t = format!(r"{base}\{user_triple_id}");
+        unsafe {
+            for (full, triple) in [(&full_z, false), (&full_t, true)] {
+                let mut hk: HKEY = ptr::null_mut();
+                assert_eq!(
+                    RegCreateKeyExW(
+                        HKEY_CURRENT_USER,
+                        wide(full).as_ptr(),
+                        0,
+                        ptr::null(),
+                        0,
+                        KEY_WRITE,
+                        ptr::null(),
+                        &mut hk,
+                        ptr::null_mut(),
+                    ),
+                    0
+                );
+                set_reg_dword(hk, "Enabled", 0).unwrap();
+                if triple {
+                    set_reg_dword(hk, "ShowBanner", 0).unwrap();
+                    set_reg_dword(hk, "ShowInActionCenter", 0).unwrap();
+                }
+                RegCloseKey(hk);
+            }
+        }
+
+        // Unmarked user 0/0/0 must NEVER be touched by find_stuck_flock_notif_mutes/heal.
+        assert!(find_stuck_flock_notif_mutes(&base).is_empty());
+        assert_eq!(heal_stuck_flock_notif_mutes(&base), 0);
+
+        // User-muted Enabled=0 app: lock -> simulate lost recovery file -> lock again -> heal/unlock.
+        apply_notif_mute(&base, user_zero_id).unwrap();
+        assert!(is_notif_key_flock_muted(&base, user_zero_id));
+        // Second lock with no recovery file must NOT overwrite FlockPrior.
+        apply_notif_mute(&base, user_zero_id).unwrap();
+        assert_eq!(find_stuck_flock_notif_mutes(&base), vec![user_zero_id.to_string()]);
+        assert_eq!(heal_stuck_flock_notif_mutes(&base), 1);
+        assert!(find_stuck_flock_notif_mutes(&base).is_empty());
+        let after_z = read_notif_setting_snapshot(&base, user_zero_id);
+        assert!(after_z.key_existed);
+        assert_eq!(
+            (after_z.orig_enabled, after_z.orig_banner, after_z.orig_action_center),
+            (Some(0), None, None),
+            "user Enabled=0 must stay muted after lock -> crash -> relock -> unlock"
+        );
+
+        // Same guarantee for a user who genuinely set all three 0/0/0 before FLOCK touched it.
+        apply_notif_mute(&base, user_triple_id).unwrap();
+        apply_notif_mute(&base, user_triple_id).unwrap();
+        assert_eq!(heal_stuck_flock_notif_mutes(&base), 1);
+        let after_t = read_notif_setting_snapshot(&base, user_triple_id);
+        assert_eq!(
+            (after_t.orig_enabled, after_t.orig_banner, after_t.orig_action_center),
+            (Some(0), Some(0), Some(0)),
+            "user 0/0/0 must stay 0/0/0 when FlockPrior recorded it"
+        );
+
+        unsafe {
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, wide(&full_z).as_ptr());
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, wide(&full_t).as_ptr());
             let _ = RegDeleteKeyW(HKEY_CURRENT_USER, wide(&base).as_ptr());
         }
     }
@@ -1949,6 +2350,34 @@ mod tests {
         assert!(url_pats.iter().any(|p| p == "wss://instagram.com"));
         assert!(url_pats.iter().any(|p| p == "ws://instagram.com"));
         assert!(!url_pats.iter().any(|p| p.contains("reddit.com")));
+    }
+
+    #[test]
+    fn chromium_list_snapshot_strips_poisoned_flock_entries_keeps_corp() {
+        let flock_pats = build_chromium_notif_block_patterns(&sample_preset_sites());
+        let poisoned_only = NotifPolicySnapshot {
+            policy_subkey: r"SOFTWARE\Policies\Google\Chrome\NotificationsBlockedForUrls".into(),
+            key_existed: true,
+            prior_values: vec![
+                ("1".into(), "https://[*.]instagram.com".into()),
+                ("2".into(), "http://[*.]snapchat.com".into()),
+            ],
+        };
+        let cleaned = strip_flock_patterns_from_snapshot(poisoned_only, &flock_pats);
+        assert!(!cleaned.key_existed);
+        assert!(cleaned.prior_values.is_empty());
+
+        let mixed = NotifPolicySnapshot {
+            policy_subkey: r"SOFTWARE\Policies\Google\Chrome\NotificationsBlockedForUrls".into(),
+            key_existed: true,
+            prior_values: vec![
+                ("1".into(), "https://[*.]instagram.com".into()),
+                ("2".into(), "https://corp.internal".into()),
+            ],
+        };
+        let cleaned_mix = strip_flock_patterns_from_snapshot(mixed, &flock_pats);
+        assert!(cleaned_mix.key_existed);
+        assert_eq!(cleaned_mix.prior_values, vec![("2".into(), "https://corp.internal".into())]);
     }
 
     #[test]

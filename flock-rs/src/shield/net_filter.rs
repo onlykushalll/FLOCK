@@ -1687,10 +1687,20 @@ pub fn snapshot_os_and_browser_policies() -> Vec<PolicyValueSnapshot> {
             names.extend(["TorDisabled", "BraveVPNDisabled", "BraveWalletDisabled"]);
         }
         for name in names {
+            let raw_prior = read_hklm_val_snap(sub, name);
+            // Never snapshot FLOCK's own lock values (left behind by a crash without recovery) as
+            // the user's original enterprise policy, otherwise every unlock re-applies them forever.
+            let is_flock_proxy_srv = name == "ProxyServer"
+                && matches!(&raw_prior, RegValSnap::Sz(s) if s.contains("127.0.0.1:"));
+            let prior = if is_flock_set_policy_value(sub, name, &raw_prior) || is_flock_proxy_srv {
+                RegValSnap::Missing
+            } else {
+                raw_prior
+            };
             snaps.push(PolicyValueSnapshot {
                 subkey: sub.into(),
                 name: name.into(),
-                prior: read_hklm_val_snap(sub, name),
+                prior,
             });
         }
     }
@@ -1700,10 +1710,16 @@ pub fn snapshot_os_and_browser_policies() -> Vec<PolicyValueSnapshot> {
         (DNSCACHE_REG_PATH, "DisableParallelAandAAAA"),
         (WINHTTP_POLICY_REG_PATH, "DisableWpad"),
     ] {
+        let raw_prior = read_hklm_val_snap(sub, name);
+        let prior = if is_flock_set_policy_value(sub, name, &raw_prior) {
+            RegValSnap::Missing
+        } else {
+            raw_prior
+        };
         snaps.push(PolicyValueSnapshot {
             subkey: sub.into(),
             name: name.into(),
-            prior: read_hklm_val_snap(sub, name),
+            prior,
         });
     }
     snaps
@@ -1952,16 +1968,25 @@ pub fn hosts_has_flock_markers() -> bool {
 pub fn has_stale_policy_leftovers() -> bool {
     unsafe {
         for sub in CHROMIUM_ROOT_POLICIES {
-            let mut hk: HKEY = ptr::null_mut();
-            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(sub).as_ptr(), 0, KEY_READ, &mut hk) == 0 {
-                let ps = query_reg_sz(hk, "ProxySettings");
-                let has_flock_proxy = ps.as_deref().is_some_and(|v| v.contains("127.0.0.1:"));
-                let quic_off = query_reg_dword(hk, "QuicAllowed") == Some(0);
-                let doh_off = query_reg_sz(hk, "DnsOverHttpsMode")
-                    .as_deref()
-                    .is_some_and(|v| v.eq_ignore_ascii_case("off"));
-                RegCloseKey(hk);
-                if has_flock_proxy || (quic_off && doh_off) {
+            let mut names = vec![
+                "QuicAllowed",
+                "BuiltInDnsClientEnabled",
+                "EncryptedClientHelloEnabled",
+                "DnsOverHttpsMode",
+                "ProxySettings",
+                "WebRtcIPHandling",
+            ];
+            if sub.contains("Brave") {
+                names.extend(["TorDisabled", "BraveVPNDisabled", "BraveWalletDisabled"]);
+            }
+            for name in names {
+                let cur = read_hklm_val_snap(sub, name);
+                if is_flock_set_policy_value(sub, name, &cur) {
+                    return true;
+                }
+            }
+            if let RegValSnap::Sz(ref srv) = read_hklm_val_snap(sub, "ProxyServer") {
+                if srv.contains("127.0.0.1:") {
                     return true;
                 }
             }
@@ -1992,8 +2017,16 @@ pub fn has_stale_policy_leftovers() -> bool {
         if read_windows_autodoh() == Some(0) {
             return true;
         }
-        if read_hklm_val_snap(WINHTTP_POLICY_REG_PATH, "DisableWpad") == RegValSnap::Dword(1) {
-            return true;
+        for (sub, name) in [
+            (DNSCLIENT_POLICY_REG_PATH, "DoHPolicy"),
+            (DNSCLIENT_POLICY_REG_PATH, "DisableSmartNameResolution"),
+            (DNSCACHE_REG_PATH, "DisableParallelAandAAAA"),
+            (WINHTTP_POLICY_REG_PATH, "DisableWpad"),
+        ] {
+            let cur = read_hklm_val_snap(sub, name);
+            if is_flock_set_policy_value(sub, name, &cur) {
+                return true;
+            }
         }
     }
     false

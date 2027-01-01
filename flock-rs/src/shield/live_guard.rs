@@ -26,12 +26,14 @@ use crate::shield::net_filter::{
 };
 use crate::shield::notif_guard::{
     apply_chromium_list_policies, apply_chromium_notif_block_policies,
-    build_chromium_url_blocklist_patterns, bump_notif_lock_epoch,
-    clear_all_chromium_url_and_notif_policies, clear_matching_notifications,
-    discover_matching_aumids_cached, is_allowed_notif_policy_subkey, is_safe_aumid,
-    read_notif_setting_snapshot, restore_chromium_notif_block_policies,
-    snapshot_chromium_list_policy, snapshot_chromium_notif_policy, NotifPolicySnapshot,
-    NotifSettingSnapshot, CHROMIUM_POLICY_SUBKEYS, NOTIF_SETTINGS_SUBKEY,
+    build_chromium_notif_block_patterns, build_chromium_url_blocklist_patterns,
+    bump_notif_lock_epoch, clear_all_chromium_url_and_notif_policies, clear_matching_notifications,
+    discover_matching_aumids_cached, find_stuck_flock_notif_mutes, heal_stuck_flock_notif_mutes,
+    is_allowed_notif_policy_subkey, is_safe_aumid, read_notif_setting_snapshot,
+    remove_flock_patterns_from_chromium_leaf, restore_chromium_notif_block_policies,
+    snapshot_chromium_list_policy, snapshot_chromium_notif_policy,
+    strip_flock_patterns_from_snapshot, NotifPolicySnapshot, NotifSettingSnapshot,
+    CHROMIUM_POLICY_SUBKEYS, NOTIF_SETTINGS_SUBKEY,
 };
 use crate::shield::reconciler::{
     apply_all as reconcile_apply_all, revert_all as reconcile_revert_all, ExeDenyResource, Journal,
@@ -685,11 +687,66 @@ pub fn load_shield_rules() -> (Vec<AppRuleDisplay>, Vec<SiteRuleDisplay>, bool, 
     (apps, sites, strict_ip, strict_policy)
 }
 
+pub fn has_flock_firefox_policy() -> bool {
+    let Some(ff_p) = firefox_policy_path() else {
+        return false;
+    };
+    if !is_allowed_ff_policy_path(&ff_p) || is_reparse_point(&ff_p) {
+        return false;
+    }
+    std::fs::read_to_string(&ff_p)
+        .map(|raw| is_flock_ff_policy_content(&raw))
+        .unwrap_or(false)
+}
+
+pub fn has_flock_ifeo_leftovers() -> bool {
+    let (custom_apps, _, _, _) = load_shield_rules();
+    for app in sample_preset_apps().into_iter().chain(custom_apps) {
+        for bn in app_target_basenames(&app) {
+            if unsafe_to_ifeo_basename(&bn) {
+                continue;
+            }
+            let sub = format!(
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\{bn}"
+            );
+            let sub_w = crate::shield::app_guard::wide(&sub);
+            unsafe {
+                let mut hk: windows_sys::Win32::System::Registry::HKEY = std::ptr::null_mut();
+                if windows_sys::Win32::System::Registry::RegOpenKeyExW(
+                    windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+                    sub_w.as_ptr(),
+                    0,
+                    windows_sys::Win32::System::Registry::KEY_READ,
+                    &mut hk,
+                ) == 0
+                {
+                    let is_flock = crate::shield::net_filter::query_reg_sz(hk, "Debugger")
+                        .map(|d| {
+                            let dl = d.to_ascii_lowercase();
+                            dl.contains("flock") || dl.contains("--blocked-app")
+                        })
+                        .unwrap_or(false);
+                    windows_sys::Win32::System::Registry::RegCloseKey(hk);
+                    if is_flock {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn has_stale_shield_state() -> bool {
+    let wh = read_winhttp_proxy();
+    let wh_loop = !wh.direct && wh.proxy_server.starts_with("127.0.0.1:");
     has_pending_recovery()
         || hosts_has_flock_markers()
         || has_stale_policy_leftovers()
         || has_dead_wininet_loopback_proxy()
+        || wh_loop
+        || has_flock_firefox_policy()
+        || has_flock_ifeo_leftovers()
 }
 
 /// Non-blocking UI-safe variant of `has_stale_shield_state()` (skips the 80ms TCP probe).
@@ -1352,7 +1409,7 @@ pub fn engage_live_lock(
             RecoveryState {
                 orig_proxy: read_wininet_proxy(),
                 orig_winhttp: read_winhttp_proxy(),
-                orig_autodoh: read_windows_autodoh(),
+                orig_autodoh: read_windows_autodoh().filter(|&v| v != 0),
                 ..RecoveryState::default()
             }
         }
@@ -1498,9 +1555,15 @@ pub fn engage_live_lock(
         }
 
         if rec.notif_policies.is_empty() {
+            let flock_pats = build_chromium_notif_block_patterns(&active_sites);
             rec.notif_policies = CHROMIUM_POLICY_SUBKEYS
                 .iter()
-                .map(|root| snapshot_chromium_notif_policy(root))
+                .map(|root| {
+                    strip_flock_patterns_from_snapshot(
+                        snapshot_chromium_notif_policy(root),
+                        &flock_pats,
+                    )
+                })
                 .collect();
             let _ = save_recovery_incremental(&rec_path, &rec);
         }
@@ -1509,14 +1572,19 @@ pub fn engage_live_lock(
         }
 
         if strict_browser_policy {
+            let url_pats = build_chromium_url_blocklist_patterns(&active_sites);
             if rec.url_block_policies.is_empty() {
                 rec.url_block_policies = CHROMIUM_POLICY_SUBKEYS
                     .iter()
-                    .map(|root| snapshot_chromium_list_policy(root, "URLBlocklist"))
+                    .map(|root| {
+                        strip_flock_patterns_from_snapshot(
+                            snapshot_chromium_list_policy(root, "URLBlocklist"),
+                            &url_pats,
+                        )
+                    })
                     .collect();
                 let _ = save_recovery_incremental(&rec_path, &rec);
             }
-            let url_pats = build_chromium_url_blocklist_patterns(&active_sites);
             if let Err(e) = apply_chromium_list_policies(&url_pats, &rec.url_block_policies) {
                 report.warnings.push(e);
             }
@@ -1531,15 +1599,21 @@ pub fn engage_live_lock(
                 }
                 if is_allowed_ff_policy_path(&ff_p) {
                     use std::io::Write;
+                    rec.ff_policy = Some(ff_p.clone());
+                    let _ = save_recovery_incremental(&rec_path, &rec);
                     let json = build_firefox_locked_policy_json(&active_sites, report.proxy_port);
+                    let mut wrote = false;
                     if let Ok(mut f) = std::fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .open(&ff_p)
                     {
                         if f.write_all(json.as_bytes()).is_ok() {
-                            rec.ff_policy = Some(ff_p);
+                            wrote = true;
                         }
+                    }
+                    if !wrote {
+                        rec.ff_policy = None;
                     }
                 }
             }
@@ -1754,6 +1828,18 @@ pub fn release_live_lock(proxy: Option<&LoopbackFilterProxy>) -> Result<String, 
                     }
                 }
             }
+        } else if let Some(ff_p) = firefox_policy_path() {
+            if is_allowed_ff_policy_path(&ff_p) && !is_reparse_point(&ff_p) {
+                if let Ok(raw) = std::fs::read_to_string(&ff_p) {
+                    if is_flock_ff_policy_content(&raw) {
+                        if let Err(e) = std::fs::remove_file(&ff_p) {
+                            if e.kind() != std::io::ErrorKind::NotFound {
+                                errs.push(format!("remove orphan firefox policy {}: {e}", ff_p.display()));
+                            }
+                        }
+                    }
+                }
+            }
         }
         if !r.notif_settings.is_empty() {
             let mut notif_journal = Journal::in_memory();
@@ -1773,12 +1859,46 @@ pub fn release_live_lock(proxy: Option<&LoopbackFilterProxy>) -> Result<String, 
             errs.extend(reconcile_revert_all(&mut notif_resources, &notif_journal).warnings);
         }
         if !r.notif_policies.is_empty() {
-            if let Err(e) = restore_chromium_notif_block_policies(&r.notif_policies) {
+            let (_, sites_cfg, _, _) = load_shield_rules();
+            let all_sites = sample_preset_sites_all_enabled(&sites_cfg);
+            let pats = build_chromium_notif_block_patterns(&all_sites);
+            let cleaned: Vec<NotifPolicySnapshot> = r
+                .notif_policies
+                .iter()
+                .cloned()
+                .map(|s| strip_flock_patterns_from_snapshot(s, &pats))
+                .collect();
+            if let Err(e) = restore_chromium_notif_block_policies(&cleaned) {
+                errs.push(e);
+            }
+        } else {
+            let (_, sites_cfg, _, _) = load_shield_rules();
+            let all_sites: Vec<SiteRuleDisplay> = sample_preset_sites_all_enabled(&sites_cfg);
+            let pats = build_chromium_notif_block_patterns(&all_sites);
+            if let Err(e) =
+                remove_flock_patterns_from_chromium_leaf("NotificationsBlockedForUrls", &pats)
+            {
                 errs.push(e);
             }
         }
         if !r.url_block_policies.is_empty() {
-            if let Err(e) = restore_chromium_notif_block_policies(&r.url_block_policies) {
+            let (_, sites_cfg, _, _) = load_shield_rules();
+            let all_sites = sample_preset_sites_all_enabled(&sites_cfg);
+            let pats = build_chromium_url_blocklist_patterns(&all_sites);
+            let cleaned: Vec<NotifPolicySnapshot> = r
+                .url_block_policies
+                .iter()
+                .cloned()
+                .map(|s| strip_flock_patterns_from_snapshot(s, &pats))
+                .collect();
+            if let Err(e) = restore_chromium_notif_block_policies(&cleaned) {
+                errs.push(e);
+            }
+        } else {
+            let (_, sites_cfg, _, _) = load_shield_rules();
+            let all_sites: Vec<SiteRuleDisplay> = sample_preset_sites_all_enabled(&sites_cfg);
+            let pats = build_chromium_url_blocklist_patterns(&all_sites);
+            if let Err(e) = remove_flock_patterns_from_chromium_leaf("URLBlocklist", &pats) {
                 errs.push(e);
             }
         }
@@ -1926,6 +2046,12 @@ pub fn release_live_lock(proxy: Option<&LoopbackFilterProxy>) -> Result<String, 
         }
     }
 
+    // Final sweep catches any leftover FLOCK-owned / poisoned triple-zero notification mutes.
+    let healed_notifs = heal_stuck_flock_notif_mutes(NOTIF_SETTINGS_SUBKEY);
+    if healed_notifs > 0 {
+        log_shield_event("NOTIF_HEALED", &format!("count={healed_notifs}"));
+    }
+
     if errs.is_empty() {
         log_shield_event(
             "UNLOCK_DONE",
@@ -1953,8 +2079,26 @@ pub fn release_live_lock(proxy: Option<&LoopbackFilterProxy>) -> Result<String, 
     }
 }
 
+fn sample_preset_sites_all_enabled(user_sites: &[SiteRuleDisplay]) -> Vec<SiteRuleDisplay> {
+    let mut out: Vec<SiteRuleDisplay> = crate::shield::domain_hash::sample_preset_sites()
+        .into_iter()
+        .chain(user_sites.iter().cloned())
+        .collect();
+    for s in &mut out {
+        s.enabled = true;
+    }
+    out
+}
+
 pub fn cleanup_stale_locks_if_any() -> Result<Option<String>, String> {
     if !has_stale_shield_state() {
+        if !has_active_wfp_session() && !find_stuck_flock_notif_mutes(NOTIF_SETTINGS_SUBKEY).is_empty() {
+            let n = heal_stuck_flock_notif_mutes(NOTIF_SETTINGS_SUBKEY);
+            if n > 0 {
+                log_shield_event("NOTIF_HEALED", &format!("startup_count={n}"));
+                return Ok(Some(format!("Healed {n} stuck notification mute(s)")));
+            }
+        }
         return Ok(None);
     }
     if !is_process_elevated() {

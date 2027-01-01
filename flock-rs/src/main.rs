@@ -129,7 +129,7 @@ fn run_cli(
 ) -> i32 {
     match args[0].as_str() {
         "version" | "--version" | "-v" => {
-            println!("FLOCK 5.4.0 (native, rust, win32, Resource Reconciler + --doctor + Zero-PS COM)");
+            println!("FLOCK 5.4.1 (native, rust, win32, Resource Reconciler + Notif Mute Auto-Heal)");
             0
         }
         "doctor" | "--doctor" => run_doctor(),
@@ -723,7 +723,7 @@ fn run_folder_cli(args: &[String]) -> i32 {
 }
 
 fn run_selftest(mitigations: defense::MitigationReport, baseline_sha: Option<[u8; 32]>) -> i32 {
-    println!("FLOCK 5.4.0 self-test suite");
+    println!("FLOCK 5.4.1 self-test suite");
     let mut pass = 0u32;
     let mut fail = 0u32;
 
@@ -890,6 +890,24 @@ fn run_doctor() -> i32 {
     let wh_loop = !wh.direct && wh.proxy_server.starts_with("127.0.0.1:");
     let autodoh_lock = shield::net_filter::read_windows_autodoh() == Some(0);
     let stale_pol = shield::net_filter::has_stale_policy_leftovers();
+    let ff_pol = shield::live_guard::has_flock_firefox_policy();
+    let ifeo_left = shield::live_guard::has_flock_ifeo_leftovers();
+    let stuck_notifs = if !pending_rec && !hosts_mark {
+        shield::notif_guard::find_stuck_flock_notif_mutes(
+            shield::notif_guard::NOTIF_SETTINGS_SUBKEY,
+        )
+    } else {
+        Vec::new()
+    };
+    let legacy_000 = if !pending_rec && !hosts_mark {
+        shield::notif_guard::find_legacy_unmarked_triple_zero_matched(
+            shield::notif_guard::NOTIF_SETTINGS_SUBKEY,
+            &apps,
+            &sites,
+        )
+    } else {
+        Vec::new()
+    };
 
     let guarded = legacy::list_guard_dpapi_entries();
     let sealed_cnt = guarded.iter().filter(|(s, _)| *s).count();
@@ -933,14 +951,24 @@ fn run_doctor() -> i32 {
     if wh_loop { issues.push("winhttp_loopback"); }
     if autodoh_lock { issues.push("autodoh_locked"); }
     if stale_pol { issues.push("stale_policies"); }
+    if ff_pol { issues.push("firefox_policy"); }
+    if ifeo_left { issues.push("ifeo_leftovers"); }
+    if !stuck_notifs.is_empty() { issues.push("stuck_muted_notifs"); }
+    if !legacy_000.is_empty() { issues.push("legacy_matched_000"); }
     if orphan_q > 0 { issues.push("orphan_v5_quarantine"); }
     if apps_com == 0 { issues.push("apps_folder_com_empty"); }
 
-    println!("FLOCK 5.4.0 --doctor (read-only)");
+    println!("FLOCK 5.4.1 --doctor (read-only)");
     println!("  env: elevated={elevated} dpi={dpi} ({scale_pct}%)");
     println!("  cfg: autolock={autolock} capture_block={capture_block} hard_enc={hard_enc} overlay={overlay} shield_sync={shield_sync}");
     println!("  shield: apps={apps_en}/{} sites={sites_en}/{} strict_ip={strict_ip} strict_pol={strict_pol} listener={listener} apps_folder_com={apps_com}", apps.len(), sites.len());
-    println!("  drift: pending_recovery={pending_rec} hosts_markers={hosts_mark} dead_wininet_proxy={dead_proxy} winhttp_loopback={wh_loop} autodoh_locked={autodoh_lock} stale_policies={stale_pol}");
+    println!("  drift: pending_recovery={pending_rec} hosts_markers={hosts_mark} dead_wininet_proxy={dead_proxy} winhttp_loopback={wh_loop} autodoh_locked={autodoh_lock} stale_policies={stale_pol} ff_policy={ff_pol} ifeo_leftovers={ifeo_left} stuck_muted_notifs={} legacy_matched_000={}", stuck_notifs.len(), legacy_000.len());
+    if !stuck_notifs.is_empty() {
+        println!("  stuck_notifs: {}", stuck_notifs.join(", "));
+    }
+    if !legacy_000.is_empty() {
+        println!("  legacy_matched_000: {}", legacy_000.join(", "));
+    }
     println!("  vault: guarded_dirs={} (sealed={sealed_cnt}, unlocked={unsealed_cnt}) orphan_v5_q={orphan_q}", guarded.len());
     if !flagged_dirs.is_empty() {
         println!("  gallery_or_cloud_hints: {}", flagged_dirs.join(", "));
@@ -955,7 +983,7 @@ fn run_doctor() -> i32 {
 
 fn print_help() {
     println!(
-        "FLOCK 5.4.0 (native, rust, win32, L0-L9 + Side HUD)
+        "FLOCK 5.4.1 (native, rust, win32, L0-L9 + Side HUD)
   flock --doctor                           read-only health, drift, COM & OneDrive check
   flock [--guard]                          open GUI or start background tray guard
   flock vault init --main <pw> --decoy <pw> [--slot-mb 4] [--argon-mib 64] [--vault <path>]

@@ -2,7 +2,8 @@ use crate::shield::app_guard::{apply_deny_execute, query_deny_execute, remove_de
 use crate::shield::domain_hash::to_hex;
 use crate::shield::live_guard::{decode_hex, is_safe_exe_restore_path};
 use crate::shield::notif_guard::{
-    apply_notif_mute, read_notif_setting_snapshot, restore_notif_setting, NotifSettingSnapshot,
+    apply_notif_mute, is_notif_key_flock_marked, is_notif_key_flock_muted,
+    read_notif_setting_snapshot, restore_notif_setting, NotifSettingSnapshot,
 };
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -212,14 +213,10 @@ impl Resource for NotifSettingResource {
     }
 
     fn observe(&self) -> Result<ResourceState, String> {
-        let snap = read_notif_setting_snapshot(&self.root_subkey, &self.aumid);
-        if snap.key_existed
-            && snap.orig_enabled == Some(0)
-            && snap.orig_banner == Some(0)
-            && snap.orig_action_center == Some(0)
-        {
-            Ok(ResourceState::Locked)
-        } else if snap.key_existed && snap.orig_enabled == Some(0) {
+        if is_notif_key_flock_muted(&self.root_subkey, &self.aumid) {
+            return Ok(ResourceState::Locked);
+        }
+        if is_notif_key_flock_marked(&self.root_subkey, &self.aumid) {
             Ok(ResourceState::Drifted)
         } else {
             Ok(ResourceState::Unlocked)
