@@ -1252,7 +1252,7 @@ pub fn build_quic_block_rule_spec(rule_name: &str) -> Vec<String> {
 }
 
 const WININET_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-const DNSCACHE_REG_PATH: &str = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters";
+pub(crate) const DNSCACHE_REG_PATH: &str = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters";
 pub const DNSCLIENT_POLICY_REG_PATH: &str = r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient";
 pub const WINHTTP_POLICY_REG_PATH: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp";

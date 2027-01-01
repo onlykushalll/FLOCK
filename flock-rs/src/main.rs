@@ -129,7 +129,7 @@ fn run_cli(
 ) -> i32 {
     match args[0].as_str() {
         "version" | "--version" | "-v" => {
-            println!("FLOCK 5.4.1 (native, rust, win32, Resource Reconciler + Notif Mute Auto-Heal)");
+            println!("FLOCK 5.5.0 (native, rust, win32, Persistent Undo Ledger + FlockPrior + Zero-PS COM)");
             0
         }
         "doctor" | "--doctor" => run_doctor(),
@@ -723,7 +723,7 @@ fn run_folder_cli(args: &[String]) -> i32 {
 }
 
 fn run_selftest(mitigations: defense::MitigationReport, baseline_sha: Option<[u8; 32]>) -> i32 {
-    println!("FLOCK 5.4.1 self-test suite");
+    println!("FLOCK 5.5.0 self-test suite");
     let mut pass = 0u32;
     let mut fail = 0u32;
 
@@ -884,6 +884,7 @@ fn run_doctor() -> i32 {
         .unwrap_or(0);
 
     let pending_rec = shield::live_guard::has_pending_recovery();
+    let ledger_entries = shield::live_guard::ledger_entry_count();
     let hosts_mark = shield::net_filter::hosts_has_flock_markers();
     let dead_proxy = shield::net_filter::has_dead_wininet_loopback_proxy();
     let wh = shield::net_filter::read_winhttp_proxy();
@@ -946,6 +947,7 @@ fn run_doctor() -> i32 {
 
     let mut issues: Vec<&str> = Vec::new();
     if pending_rec { issues.push("pending_recovery"); }
+    if ledger_entries > 0 && !pending_rec && !hosts_mark { issues.push("ledger_not_empty"); }
     if hosts_mark { issues.push("hosts_markers"); }
     if dead_proxy { issues.push("dead_wininet_proxy"); }
     if wh_loop { issues.push("winhttp_loopback"); }
@@ -958,11 +960,11 @@ fn run_doctor() -> i32 {
     if orphan_q > 0 { issues.push("orphan_v5_quarantine"); }
     if apps_com == 0 { issues.push("apps_folder_com_empty"); }
 
-    println!("FLOCK 5.4.1 --doctor (read-only)");
+    println!("FLOCK 5.5.0 --doctor (read-only)");
     println!("  env: elevated={elevated} dpi={dpi} ({scale_pct}%)");
     println!("  cfg: autolock={autolock} capture_block={capture_block} hard_enc={hard_enc} overlay={overlay} shield_sync={shield_sync}");
     println!("  shield: apps={apps_en}/{} sites={sites_en}/{} strict_ip={strict_ip} strict_pol={strict_pol} listener={listener} apps_folder_com={apps_com}", apps.len(), sites.len());
-    println!("  drift: pending_recovery={pending_rec} hosts_markers={hosts_mark} dead_wininet_proxy={dead_proxy} winhttp_loopback={wh_loop} autodoh_locked={autodoh_lock} stale_policies={stale_pol} ff_policy={ff_pol} ifeo_leftovers={ifeo_left} stuck_muted_notifs={} legacy_matched_000={}", stuck_notifs.len(), legacy_000.len());
+    println!("  drift: pending_recovery={pending_rec} ledger_entries={ledger_entries} hosts_markers={hosts_mark} dead_wininet_proxy={dead_proxy} winhttp_loopback={wh_loop} autodoh_locked={autodoh_lock} stale_policies={stale_pol} ff_policy={ff_pol} ifeo_leftovers={ifeo_left} stuck_muted_notifs={} legacy_matched_000={}", stuck_notifs.len(), legacy_000.len());
     if !stuck_notifs.is_empty() {
         println!("  stuck_notifs: {}", stuck_notifs.join(", "));
     }
@@ -983,7 +985,7 @@ fn run_doctor() -> i32 {
 
 fn print_help() {
     println!(
-        "FLOCK 5.4.1 (native, rust, win32, L0-L9 + Side HUD)
+        "FLOCK 5.5.0 (native, rust, win32, L0-L9 + Side HUD)
   flock --doctor                           read-only health, drift, COM & OneDrive check
   flock [--guard]                          open GUI or start background tray guard
   flock vault init --main <pw> --decoy <pw> [--slot-mb 4] [--argon-mib 64] [--vault <path>]

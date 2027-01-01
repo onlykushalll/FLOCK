@@ -5,6 +5,8 @@ pub mod browser_guard;
 #[allow(dead_code)]
 pub mod domain_hash;
 #[allow(dead_code)]
+pub mod ledger;
+#[allow(dead_code)]
 pub mod live_guard;
 #[allow(dead_code)]
 pub mod net_filter;

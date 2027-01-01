@@ -2,7 +2,7 @@
     any_component_is_reparse_point, app_target_basenames,
     is_local_drive_abs_path, is_process_elevated, is_reparse_point, list_running_processes,
     pin_non_reparse_dir, remove_deny_execute, restore_ifeo_debugger, run_cmd_timeout,
-    sample_preset_apps, set_ifeo_debugger, set_process_dacl_hardened, system_exe_path,
+    sample_preset_apps, set_process_dacl_hardened, system_exe_path,
     terminate_guarded_apps, unsafe_to_ifeo_basename, AppRuleDisplay,
 };
 use crate::shield::browser_guard::{
@@ -35,10 +35,7 @@ use crate::shield::notif_guard::{
     strip_flock_patterns_from_snapshot, NotifPolicySnapshot, NotifSettingSnapshot,
     CHROMIUM_POLICY_SUBKEYS, NOTIF_SETTINGS_SUBKEY,
 };
-use crate::shield::reconciler::{
-    apply_all as reconcile_apply_all, revert_all as reconcile_revert_all, ExeDenyResource, Journal,
-    NotifSettingResource, Resource,
-};
+use crate::shield::ledger::{Ledger, LedgerTarget, RegHive};
 use crate::shield::wfp_guard::{discover_browser_binaries_for_wfp, WfpDynamicSession};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -482,7 +479,7 @@ fn allowed_program_files_roots() -> Vec<String> {
     roots
 }
 
-fn is_allowed_ff_policy_path(path: &Path) -> bool {
+pub(crate) fn is_allowed_ff_policy_path(path: &Path) -> bool {
     if !is_local_drive_abs_path(path) || any_component_is_reparse_point(path) {
         return false;
     }
@@ -737,10 +734,19 @@ pub fn has_flock_ifeo_leftovers() -> bool {
     false
 }
 
+pub fn protected_ledger_path() -> PathBuf {
+    protected_data_dir().join("shield-ledger.txt")
+}
+
+pub fn ledger_entry_count() -> usize {
+    Ledger::entry_count_on_disk(&protected_ledger_path())
+}
+
 pub fn has_stale_shield_state() -> bool {
     let wh = read_winhttp_proxy();
     let wh_loop = !wh.direct && wh.proxy_server.starts_with("127.0.0.1:");
     has_pending_recovery()
+        || ledger_entry_count() > 0
         || hosts_has_flock_markers()
         || has_stale_policy_leftovers()
         || has_dead_wininet_loopback_proxy()
@@ -1417,6 +1423,7 @@ pub fn engage_live_lock(
         return Err("refused reparse recovery file".into());
     };
     save_recovery_incremental(&rec_path, &rec)?;
+    let mut ledger = Ledger::open(protected_ledger_path());
 
     let mut report = LiveLockReport {
         proxy_port: proxy.addr().port(),
@@ -1499,7 +1506,7 @@ pub fn engage_live_lock(
             rec.winhttp_locked = true;
             let _ = save_recovery_incremental(&rec_path, &rec);
         }
-        if let Err(e) = set_windows_autodoh(Some(0)) {
+        if let Err(e) = ledger.apply_autodoh_locked() {
             report.warnings.push(e);
         } else {
             rec.autodoh_locked = true;
@@ -1601,6 +1608,7 @@ pub fn engage_live_lock(
                     use std::io::Write;
                     rec.ff_policy = Some(ff_p.clone());
                     let _ = save_recovery_incremental(&rec_path, &rec);
+                    let _ = ledger.record_file_created(&ff_p);
                     let json = build_firefox_locked_policy_json(&active_sites, report.proxy_port);
                     let mut wrote = false;
                     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -1614,6 +1622,7 @@ pub fn engage_live_lock(
                     }
                     if !wrote {
                         rec.ff_policy = None;
+                        ledger.unrecord_if_absent(&LedgerTarget::FileCreated { path: ff_p });
                     }
                 }
             }
@@ -1672,14 +1681,14 @@ pub fn engage_live_lock(
             rec.ifeo.push((bn.clone(), None));
             let _ = save_recovery_incremental(&rec_path, &rec);
         }
-        match set_ifeo_debugger(&bn, &dbg_cmd) {
+        match ledger.apply_ifeo_debugger(&bn, &dbg_cmd) {
             Ok(_prev) => {
                 report.ifeo_count += 1;
             }
             Err(e) => report.warnings.push(e),
         }
     }
-    // 2a. Declarative Resource Reconciler: instant native HKCU notification mutes
+    // 2a. Persistent Ledger + Reconciler: instant native HKCU notification mutes (FlockPrior)
     //     BEFORE exe ACL denies to narrow the push-notification race window.
     let (notif_criteria, matched_aumids) = discover_matching_aumids_cached(apps, sites);
     if !matched_aumids.is_empty() {
@@ -1690,23 +1699,18 @@ pub fn engage_live_lock(
             }
         }
         let _ = save_recovery_incremental(&rec_path, &rec);
-        let mut notif_journal = Journal::in_memory();
-        let mut notif_resources: Vec<Box<dyn Resource>> = matched_aumids
-            .iter()
-            .map(|aid| {
-                Box::new(NotifSettingResource {
-                    root_subkey: NOTIF_SETTINGS_SUBKEY.to_string(),
-                    aumid: aid.clone(),
-                }) as Box<dyn Resource>
-            })
-            .collect();
-        let nrep = reconcile_apply_all(&mut notif_resources, &mut notif_journal);
-        report.notifs_muted = nrep.applied + nrep.already_locked;
-        report.warnings.extend(nrep.warnings);
+        let mut notif_ok = 0usize;
+        for aumid in &matched_aumids {
+            match ledger.apply_notif_mute(aumid) {
+                Ok(()) => notif_ok += 1,
+                Err(e) => report.warnings.push(e),
+            }
+        }
+        report.notifs_muted = notif_ok;
     }
 
-    // 2b. Declarative Resource Reconciler: native advapi32 DENY FILE_READ_DATA|FILE_EXECUTE
-    let mut exe_resources: Vec<Box<dyn Resource>> = Vec::new();
+    // 2b. Persistent Ledger + native advapi32 DENY FILE_READ_DATA|FILE_EXECUTE
+    let mut exe_count = 0usize;
     for app in apps.iter().filter(|a| a.enabled) {
         if app.exe_path.contains('\\') || app.exe_path.contains('/') {
             let p = PathBuf::from(&app.exe_path);
@@ -1717,16 +1721,14 @@ pub fn engage_live_lock(
                     rec.exes.push(p.clone());
                     let _ = save_recovery_incremental(&rec_path, &rec);
                 }
-                exe_resources.push(Box::new(ExeDenyResource { exe_path: p }));
+                match ledger.apply_exe_deny(&p) {
+                    Ok(()) => exe_count += 1,
+                    Err(e) => report.warnings.push(e),
+                }
             }
         }
     }
-    if !exe_resources.is_empty() {
-        let mut exe_journal = Journal::in_memory();
-        let erep = reconcile_apply_all(&mut exe_resources, &mut exe_journal);
-        report.ntfs_count = erep.applied + erep.already_locked;
-        report.warnings.extend(erep.warnings);
-    }
+    report.ntfs_count = exe_count;
 
     // 3. Native in-process WinRT toast history clear (<5 ms) + optional detached browser-toast sweep
     let _ = bump_notif_lock_epoch();
@@ -1799,29 +1801,45 @@ pub fn release_live_lock(proxy: Option<&LoopbackFilterProxy>) -> Result<String, 
     };
 
     let mut errs = Vec::new();
+    let mut ledger = Ledger::open(protected_ledger_path());
+    let ledger_rep = ledger.revert_all();
+    errs.extend(ledger_rep.errors);
+    if ledger_rep.reverted > 0 || ledger_rep.preserved_user_edits > 0 {
+        log_shield_event(
+            "LEDGER_REVERT",
+            &format!(
+                "reverted={} clean={} preserved_user={}",
+                ledger_rep.reverted, ledger_rep.already_clean, ledger_rep.preserved_user_edits
+            ),
+        );
+    }
     let mut restored_proxy = ProxySnapshot::neutral_unlocked();
 
     if let Some(ref r) = rec {
         restored_proxy = r.orig_proxy.clone();
         for (bn, prev) in &r.ifeo {
+            let key = LedgerTarget::IfeoDebugger { exe_basename: bn.clone() };
+            if ledger_rep.handled_targets.contains(&key) {
+                continue;
+            }
             if let Err(e) = restore_ifeo_debugger(bn, prev.as_deref()) {
                 errs.push(e);
             }
         }
         if !r.exes.is_empty() {
-            let mut exe_journal = Journal::in_memory();
-            let mut exe_resources: Vec<Box<dyn Resource>> = Vec::new();
             for exe in &r.exes {
-                if is_safe_exe_restore_path(exe) {
-                    let key = exe.to_string_lossy().to_string();
-                    let _ = exe_journal.record_before_apply(ExeDenyResource::KIND, &key, "1");
-                    exe_resources.push(Box::new(ExeDenyResource { exe_path: exe.clone() }));
+                let key = LedgerTarget::ExeDeny { path: exe.clone() };
+                if ledger_rep.handled_targets.contains(&key) || !is_safe_exe_restore_path(exe) {
+                    continue;
+                }
+                if let Err(e) = remove_deny_execute(exe) {
+                    errs.push(e);
                 }
             }
-            errs.extend(reconcile_revert_all(&mut exe_resources, &exe_journal).warnings);
         }
         if let Some(ref ff) = r.ff_policy {
-            if is_allowed_ff_policy_path(ff) {
+            let key = LedgerTarget::FileCreated { path: ff.clone() };
+            if !ledger_rep.handled_targets.contains(&key) && is_allowed_ff_policy_path(ff) {
                 if let Err(e) = std::fs::remove_file(ff) {
                     if e.kind() != std::io::ErrorKind::NotFound {
                         errs.push(format!("remove firefox policy {}: {e}", ff.display()));
@@ -1829,7 +1847,11 @@ pub fn release_live_lock(proxy: Option<&LoopbackFilterProxy>) -> Result<String, 
                 }
             }
         } else if let Some(ff_p) = firefox_policy_path() {
-            if is_allowed_ff_policy_path(&ff_p) && !is_reparse_point(&ff_p) {
+            let key = LedgerTarget::FileCreated { path: ff_p.clone() };
+            if !ledger_rep.handled_targets.contains(&key)
+                && is_allowed_ff_policy_path(&ff_p)
+                && !is_reparse_point(&ff_p)
+            {
                 if let Ok(raw) = std::fs::read_to_string(&ff_p) {
                     if is_flock_ff_policy_content(&raw) {
                         if let Err(e) = std::fs::remove_file(&ff_p) {
@@ -1842,21 +1864,15 @@ pub fn release_live_lock(proxy: Option<&LoopbackFilterProxy>) -> Result<String, 
             }
         }
         if !r.notif_settings.is_empty() {
-            let mut notif_journal = Journal::in_memory();
-            let mut notif_resources: Vec<Box<dyn Resource>> = Vec::new();
             for ns in &r.notif_settings {
-                let key = format!("{}::{}", NOTIF_SETTINGS_SUBKEY, ns.aumid);
-                let _ = notif_journal.record_before_apply(
-                    NotifSettingResource::KIND,
-                    &key,
-                    &ns.serialize_line(),
-                );
-                notif_resources.push(Box::new(NotifSettingResource {
-                    root_subkey: NOTIF_SETTINGS_SUBKEY.to_string(),
-                    aumid: ns.aumid.clone(),
-                }));
+                let key = LedgerTarget::NotifMute { aumid: ns.aumid.clone() };
+                if ledger_rep.handled_targets.contains(&key) {
+                    continue;
+                }
+                if let Err(e) = crate::shield::notif_guard::restore_notif_setting(NOTIF_SETTINGS_SUBKEY, ns) {
+                    errs.push(e);
+                }
             }
-            errs.extend(reconcile_revert_all(&mut notif_resources, &notif_journal).warnings);
         }
         if !r.notif_policies.is_empty() {
             let (_, sites_cfg, _, _) = load_shield_rules();
@@ -1981,17 +1997,24 @@ pub fn release_live_lock(proxy: Option<&LoopbackFilterProxy>) -> Result<String, 
     flush_dns_cache();
     broadcast_policy_changed();
 
-    // Unconditional AutoDoH & WinHTTP safety restore even if recovery flags were missed on partial lock.
-    let live_autodoh = read_windows_autodoh();
-    if let Some(ref r) = rec {
-        if r.autodoh_locked || (live_autodoh == Some(0) && r.orig_autodoh != Some(0)) {
-            if let Err(e) = set_windows_autodoh(r.orig_autodoh) {
+    // Unconditional AutoDoH & WinHTTP safety restore (skip AutoDoH if ledger already verified/preserved user edit).
+    let autodoh_key = LedgerTarget::RegVal {
+        hive: RegHive::Hklm,
+        subkey: crate::shield::net_filter::DNSCACHE_REG_PATH.to_string(),
+        name: "EnableAutoDoh".to_string(),
+    };
+    if !ledger_rep.handled_targets.contains(&autodoh_key) {
+        let live_autodoh = read_windows_autodoh();
+        if let Some(ref r) = rec {
+            if r.autodoh_locked || (live_autodoh == Some(0) && r.orig_autodoh != Some(0)) {
+                if let Err(e) = set_windows_autodoh(r.orig_autodoh) {
+                    errs.push(e);
+                }
+            }
+        } else if live_autodoh == Some(0) {
+            if let Err(e) = set_windows_autodoh(None) {
                 errs.push(e);
             }
-        }
-    } else if live_autodoh == Some(0) {
-        if let Err(e) = set_windows_autodoh(None) {
-            errs.push(e);
         }
     }
     let cur_wh = read_winhttp_proxy();
