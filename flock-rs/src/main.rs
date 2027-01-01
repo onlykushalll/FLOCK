@@ -129,7 +129,7 @@ fn run_cli(
 ) -> i32 {
     match args[0].as_str() {
         "version" | "--version" | "-v" => {
-            println!("FLOCK 5.5.1 (native, rust, win32, Persistent Undo Ledger + FlockPrior + Zero-PS COM)");
+            println!("FLOCK 5.5.2 (native, rust, win32, Persistent Undo Ledger + FlockPrior + Zero-PS COM)");
             0
         }
         "doctor" | "--doctor" => run_doctor(),
@@ -723,7 +723,7 @@ fn run_folder_cli(args: &[String]) -> i32 {
 }
 
 fn run_selftest(mitigations: defense::MitigationReport, baseline_sha: Option<[u8; 32]>) -> i32 {
-    println!("FLOCK 5.5.1 self-test suite");
+    println!("FLOCK 5.5.2 self-test suite");
     let mut pass = 0u32;
     let mut fail = 0u32;
 
@@ -960,7 +960,7 @@ fn run_doctor() -> i32 {
     if orphan_q > 0 { issues.push("orphan_v5_quarantine"); }
     if apps_com == 0 { issues.push("apps_folder_com_empty"); }
 
-    println!("FLOCK 5.5.1 --doctor (read-only)");
+    println!("FLOCK 5.5.2 --doctor (read-only)");
     println!("  env: elevated={elevated} dpi={dpi} ({scale_pct}%)");
     println!("  cfg: autolock={autolock} capture_block={capture_block} hard_enc={hard_enc} overlay={overlay} shield_sync={shield_sync}");
     println!("  shield: apps={apps_en}/{} sites={sites_en}/{} strict_ip={strict_ip} strict_pol={strict_pol} listener={listener} apps_folder_com={apps_com}", apps.len(), sites.len());
@@ -985,7 +985,7 @@ fn run_doctor() -> i32 {
 
 fn print_help() {
     println!(
-        "FLOCK 5.5.1 (native, rust, win32, L0-L9 + Side HUD)
+        "FLOCK 5.5.2 (native, rust, win32, L0-L9 + Side HUD)
   flock --doctor                           read-only health, drift, COM & OneDrive check
   flock [--guard]                          open GUI or start background tray guard
   flock vault init --main <pw> --decoy <pw> [--slot-mb 4] [--argon-mib 64] [--vault <path>]

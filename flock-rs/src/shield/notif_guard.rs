@@ -801,7 +801,7 @@ pub fn discover_matching_aumids_cached(
         }
     }
     let mut need_refresh = true;
-    let cached_list = START_APPS_CACHE
+    let mut cached_list = START_APPS_CACHE
         .get_or_init(|| Mutex::new(None))
         .lock()
         .ok()
@@ -811,6 +811,21 @@ pub fn discover_matching_aumids_cached(
                 Arc::clone(arc)
             })
         });
+    if cached_list.is_none() {
+        // Cold-start path (e.g. `--tray --shield-autolock`): run pure-Rust shell:AppsFolder COM
+        // synchronously (<5 ms, zero PowerShell) so opaque Chrome._crx_* PWAs are muted on the
+        // very first lock instead of waiting for the background warmer.
+        if let Ok(list) = discover_start_app_aumids_native() {
+            if !list.is_empty() {
+                let arc = Arc::new(list);
+                if let Ok(mut g) = START_APPS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+                    *g = Some((Instant::now(), Arc::clone(&arc)));
+                }
+                cached_list = Some(arc);
+                need_refresh = false;
+            }
+        }
+    }
     if need_refresh {
         warm_start_apps_cache_async();
     }
@@ -2393,6 +2408,14 @@ mod tests {
         let apps = discover_start_app_aumids_native().expect("AppsFolder COM enumeration");
         assert!(!apps.is_empty(), "expected at least one app in shell:AppsFolder");
         assert!(apps.iter().all(|(id, name)| !id.is_empty() && !name.is_empty()));
+        // Verify cold-start cached lookup populates START_APPS_CACHE synchronously without PS.
+        let _ = discover_matching_aumids_cached(&[], &sample_preset_sites());
+        let cached_present = START_APPS_CACHE
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|g| g.as_ref().map(|(_, arc)| !arc.is_empty()))
+            .unwrap_or(false);
+        assert!(cached_present, "START_APPS_CACHE must be populated synchronously on cold lookup");
     }
 
     #[test]
