@@ -19,10 +19,9 @@ use crate::shield::net_filter::{
     has_stale_policy_leftovers, hosts_file_path, hosts_has_flock_markers, is_safe_winhttp_bypass,
     is_safe_winhttp_server, read_windows_autodoh, read_winhttp_proxy, read_wininet_proxy,
     remove_hosts_sinkhole_from_path, resolve_safe_sinkhole_ips, restore_os_and_browser_policies,
-    restore_winhttp_proxy, set_browser_doh_quic_policies, set_hosts_readonly,
-    set_os_dns_and_wpad_policies, set_quic_firewall_block, set_site_ip_firewall_block,
+    restore_winhttp_proxy, set_hosts_readonly, set_quic_firewall_block, set_site_ip_firewall_block,
     set_windows_autodoh, snapshot_os_and_browser_policies, LoopbackFilterProxy,
-    PolicyValueSnapshot, ProxySnapshot, WinHttpSnapshot,
+    PolicyValueSnapshot, ProxySnapshot, RegValSnap, WinHttpSnapshot,
 };
 use crate::shield::notif_guard::{
     apply_chromium_list_policies, apply_chromium_notif_block_policies,
@@ -759,6 +758,7 @@ pub fn has_stale_shield_state() -> bool {
 pub fn has_stale_shield_state_fast() -> bool {
     has_active_wfp_session()
         || has_pending_recovery()
+        || ledger_entry_count() > 0
         || hosts_has_flock_markers()
         || has_stale_policy_leftovers()
 }
@@ -1550,12 +1550,12 @@ pub fn engage_live_lock(
         } else {
             None
         };
-        if let Err(e) = set_browser_doh_quic_policies(true, policy_proxy_port) {
+        if let Err(e) = ledger.apply_browser_doh_quic_policies(policy_proxy_port) {
             report.warnings.push(e);
         } else {
             rec.policies = true;
         }
-        if let Err(e) = set_os_dns_and_wpad_policies(true) {
+        if let Err(e) = ledger.apply_os_dns_and_wpad_policies() {
             report.warnings.push(e);
         } else {
             rec.policies = true;
@@ -1969,29 +1969,50 @@ pub fn release_live_lock(proxy: Option<&LoopbackFilterProxy>) -> Result<String, 
         }
     }
     let cur_port = proxy.map(|p| p.addr().port()).unwrap_or(0);
+    let ledger_handled_hklm: Vec<PolicyValueSnapshot> = ledger_rep
+        .handled_targets
+        .iter()
+        .filter_map(|t| match t {
+            LedgerTarget::RegVal {
+                hive: RegHive::Hklm,
+                subkey,
+                name,
+            } => Some(PolicyValueSnapshot {
+                subkey: subkey.clone(),
+                name: name.clone(),
+                prior: RegValSnap::Missing,
+            }),
+            _ => None,
+        })
+        .collect();
+    let is_ledger_handled_hklm = |sub: &str, name: &str| {
+        ledger_handled_hklm
+            .iter()
+            .any(|h| h.subkey.eq_ignore_ascii_case(sub) && h.name.eq_ignore_ascii_case(name))
+    };
     if let Some(ref r) = rec {
         if !r.os_policies.is_empty() {
-            if let Err(e) = restore_os_and_browser_policies(&r.os_policies) {
+            let unhandled_os: Vec<PolicyValueSnapshot> = r
+                .os_policies
+                .iter()
+                .filter(|s| !is_ledger_handled_hklm(&s.subkey, &s.name))
+                .cloned()
+                .collect();
+            if !unhandled_os.is_empty() {
+                if let Err(e) = restore_os_and_browser_policies(&unhandled_os) {
+                    errs.push(e);
+                }
+            }
+            let mut skip_for_clear = r.os_policies.clone();
+            skip_for_clear.extend(ledger_handled_hklm.iter().cloned());
+            if let Err(e) = clear_flock_only_policy_values(&skip_for_clear) {
                 errs.push(e);
             }
-            if let Err(e) = clear_flock_only_policy_values(&r.os_policies) {
-                errs.push(e);
-            }
-        } else {
-            if let Err(e) = set_browser_doh_quic_policies(false, None) {
-                errs.push(e);
-            }
-            if let Err(e) = set_os_dns_and_wpad_policies(false) {
-                errs.push(e);
-            }
-        }
-    } else {
-        if let Err(e) = set_browser_doh_quic_policies(false, None) {
+        } else if let Err(e) = clear_flock_only_policy_values(&ledger_handled_hklm) {
             errs.push(e);
         }
-        if let Err(e) = set_os_dns_and_wpad_policies(false) {
-            errs.push(e);
-        }
+    } else if let Err(e) = clear_flock_only_policy_values(&ledger_handled_hklm) {
+        errs.push(e);
     }
     cleanup_empty_policy_roots();
     flush_dns_cache();

@@ -8,7 +8,8 @@ use crate::shield::live_guard::{
 };
 use crate::shield::net_filter::{
     cleanup_empty_policy_roots, is_allowed_policy_value, query_reg_dword, query_reg_sz,
-    set_reg_dword, set_reg_sz, DNSCACHE_REG_PATH,
+    set_reg_dword, set_reg_sz, CHROMIUM_ROOT_POLICIES, DNSCACHE_REG_PATH,
+    DNSCLIENT_POLICY_REG_PATH, WINHTTP_POLICY_REG_PATH,
 };
 use crate::shield::notif_guard::{
     apply_notif_mute, is_notif_key_flock_marked, is_safe_aumid, read_notif_setting_snapshot,
@@ -413,13 +414,92 @@ impl Ledger {
             subkey: subkey.to_string(),
             name: name.to_string(),
         };
-        let prior = read_reg_val(hive, subkey, name);
-        self.record_entry(target, prior, written.clone())?;
+        if !self.entries.iter().any(|e| e.target == target) {
+            let prior = read_reg_val(hive, subkey, name);
+            if matches!(written, LedgerVal::Missing) && matches!(prior, LedgerVal::Missing) {
+                return Ok(());
+            }
+            self.record_entry(target, prior, written.clone())?;
+        }
         write_reg_val(hive, subkey, name, &written)
     }
 
     pub fn apply_autodoh_locked(&mut self) -> Result<(), String> {
         self.apply_reg_val(RegHive::Hklm, DNSCACHE_REG_PATH, "EnableAutoDoh", LedgerVal::Dword(0))
+    }
+
+    pub fn apply_os_dns_and_wpad_policies(&mut self) -> Result<(), String> {
+        let mut errs = Vec::new();
+        for (sub, name, val) in [
+            (DNSCLIENT_POLICY_REG_PATH, "DoHPolicy", 1u32),
+            (DNSCLIENT_POLICY_REG_PATH, "DisableSmartNameResolution", 1u32),
+            (DNSCACHE_REG_PATH, "DisableParallelAandAAAA", 1u32),
+            (WINHTTP_POLICY_REG_PATH, "DisableWpad", 1u32),
+        ] {
+            if let Err(e) = self.apply_reg_val(RegHive::Hklm, sub, name, LedgerVal::Dword(val)) {
+                errs.push(e);
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join(" | "))
+        }
+    }
+
+    pub fn apply_browser_doh_quic_policies(&mut self, proxy_port: Option<u16>) -> Result<(), String> {
+        let mut errs = Vec::new();
+        for sub in CHROMIUM_ROOT_POLICIES {
+            let mut note = |r: Result<(), String>| {
+                if let Err(e) = r {
+                    errs.push(e);
+                }
+            };
+            note(self.apply_reg_val(RegHive::Hklm, sub, "QuicAllowed", LedgerVal::Dword(0)));
+            note(self.apply_reg_val(
+                RegHive::Hklm,
+                sub,
+                "BuiltInDnsClientEnabled",
+                LedgerVal::Dword(0),
+            ));
+            note(self.apply_reg_val(
+                RegHive::Hklm,
+                sub,
+                "EncryptedClientHelloEnabled",
+                LedgerVal::Dword(0),
+            ));
+            note(self.apply_reg_val(
+                RegHive::Hklm,
+                sub,
+                "DnsOverHttpsMode",
+                LedgerVal::Sz("off".into()),
+            ));
+            note(self.apply_reg_val(
+                RegHive::Hklm,
+                sub,
+                "WebRtcIPHandling",
+                LedgerVal::Sz("disable_non_proxied_udp".into()),
+            ));
+            if let Some(port) = proxy_port {
+                let json = format!(
+                    "{{\"ProxyMode\":\"fixed_servers\",\"ProxyServer\":\"127.0.0.1:{port}\",\"ProxyBypassList\":\"<local>;localhost;127.0.0.1\"}}"
+                );
+                note(self.apply_reg_val(RegHive::Hklm, sub, "ProxySettings", LedgerVal::Sz(json)));
+                for dep in ["ProxyMode", "ProxyServer", "ProxyBypassList"] {
+                    note(self.apply_reg_val(RegHive::Hklm, sub, dep, LedgerVal::Missing));
+                }
+            }
+            if sub.contains("Brave") {
+                for name in ["TorDisabled", "BraveVPNDisabled", "BraveWalletDisabled"] {
+                    note(self.apply_reg_val(RegHive::Hklm, sub, name, LedgerVal::Dword(1)));
+                }
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join(" | "))
+        }
     }
 
     pub fn apply_ifeo_debugger(&mut self, exe_basename: &str, debugger_cmd: &str) -> Result<Option<String>, String> {
@@ -724,5 +804,76 @@ mod tests {
         let ok_ifeo = to_hex(b"Discord.exe");
         let parsed = LedgerEntry::parse(&format!("L|I|{ok_ifeo}|S:{evil_val}|S:{evil_val}")).unwrap();
         assert_eq!(parsed.prior, LedgerVal::Missing, "IFEO prior must never restore arbitrary disk cmd");
+    }
+
+    #[test]
+    fn ledger_missing_noop_delete_restore_and_policy_allowlist() {
+        // Every scalar HKLM policy written via Ledger must pass is_allowed_policy_value.
+        for (sub, name) in [
+            (DNSCLIENT_POLICY_REG_PATH, "DoHPolicy"),
+            (DNSCLIENT_POLICY_REG_PATH, "DisableSmartNameResolution"),
+            (DNSCACHE_REG_PATH, "DisableParallelAandAAAA"),
+            (DNSCACHE_REG_PATH, "EnableAutoDoh"),
+            (WINHTTP_POLICY_REG_PATH, "DisableWpad"),
+        ] {
+            assert!(is_allowed_policy_value(sub, name), "not allowlisted: {sub}\\{name}");
+        }
+        for sub in CHROMIUM_ROOT_POLICIES {
+            for name in [
+                "QuicAllowed",
+                "BuiltInDnsClientEnabled",
+                "EncryptedClientHelloEnabled",
+                "DnsOverHttpsMode",
+                "WebRtcIPHandling",
+                "ProxySettings",
+                "ProxyMode",
+                "ProxyServer",
+                "ProxyBypassList",
+            ] {
+                assert!(is_allowed_policy_value(sub, name), "not allowlisted: {sub}\\{name}");
+            }
+            if sub.contains("Brave") {
+                for name in ["TorDisabled", "BraveVPNDisabled", "BraveWalletDisabled"] {
+                    assert!(is_allowed_policy_value(sub, name), "not allowlisted: {sub}\\{name}");
+                }
+            }
+        }
+
+        // Missing -> Missing creates no ledger line; Dword(1) -> Missing restores on revert
+        // and preserves mid-lock user/admin edits.
+        let root = format!(r"Software\FLOCK_LedgerDelTest_{}", std::process::id());
+        let lpath = std::env::temp_dir().join(format!("flock_ledger_del_{}.txt", std::process::id()));
+        let _ = fs::remove_file(&lpath);
+        write_reg_val(RegHive::Hkcu, &root, "DepKey", &LedgerVal::Dword(5)).unwrap();
+
+        let mut l = open_test_ledger(lpath.clone());
+        l.apply_reg_val(RegHive::Hkcu, &root, "AbsentKey", LedgerVal::Missing).unwrap();
+        assert_eq!(Ledger::entry_count_on_disk(&lpath), 0, "Missing->Missing must be a no-op");
+        l.apply_reg_val(RegHive::Hkcu, &root, "DepKey", LedgerVal::Missing).unwrap();
+        assert_eq!(read_reg_val(RegHive::Hkcu, &root, "DepKey"), LedgerVal::Missing);
+        assert_eq!(Ledger::entry_count_on_disk(&lpath), 1);
+        drop(l);
+
+        let mut r = open_test_ledger(lpath.clone());
+        let rep = r.revert_all();
+        assert!(rep.errors.is_empty());
+        assert_eq!(rep.reverted, 1);
+        assert_eq!(read_reg_val(RegHive::Hkcu, &root, "DepKey"), LedgerVal::Dword(5));
+        assert_eq!(Ledger::entry_count_on_disk(&lpath), 0);
+
+        // Mid-lock edit after deletion -> preserved.
+        let mut l2 = open_test_ledger(lpath.clone());
+        l2.apply_reg_val(RegHive::Hkcu, &root, "DepKey", LedgerVal::Missing).unwrap();
+        write_reg_val(RegHive::Hkcu, &root, "DepKey", &LedgerVal::Dword(99)).unwrap();
+        drop(l2);
+        let mut r2 = open_test_ledger(lpath.clone());
+        let rep2 = r2.revert_all();
+        assert_eq!(rep2.preserved_user_edits, 1);
+        assert_eq!(read_reg_val(RegHive::Hkcu, &root, "DepKey"), LedgerVal::Dword(99));
+
+        let _ = write_reg_val(RegHive::Hkcu, &root, "DepKey", &LedgerVal::Missing);
+        unsafe {
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, wide(&root).as_ptr());
+        }
     }
 }
